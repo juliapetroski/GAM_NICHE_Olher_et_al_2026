@@ -1,0 +1,286 @@
+---
+title: "00_scam"
+author: "Julia Petroski Olher based on GAM-NICHE Course and the script of Chust, Leire Ibaibarriaga, Leire Citores, Eduardo Ramirez-Romero & Mireia Valle"
+date: "2025-04-15"
+output: html_document
+editor_options: 
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+# Script information
+With this script we generate a sc-gam models for each species and we save them
+
+# Loading required libraries
+```{r}
+library(scam)
+library(mgcv)
+library(plotmo)
+library(sf)
+#library(rgdal)
+library(ggplot2)
+library(dplyr)
+library(fields) #imageplot
+library(maps) #map world
+library(raster)
+library(RColorBrewer)#color palette
+library(readxl)
+library(tidyverse)
+library(here)
+
+#SDMTools - install RTools and follow: https://cran.r-project.org/bin/windows/Rtools/
+#install.packages("remotes")
+#remotes::install_version("SDMTools", "1.1-221.2")
+library(SDMTools)
+library(dismo)
+library(stringr)
+```
+
+# Source the function for forward selection of the variables developed by libaibarriaga criterium: AIC and pvalue
+```{r}
+source(here::here ("scripts", "04_SCGAMs","function_scam_selection_optimized.R"))
+```
+
+# Vector with all variable names
+```{r}
+# All environmental vars
+var_names <- c('MLD',
+               "CHL_5", "CHL_200",
+               #'N3_5', 'N3_200',
+               'SAL_5', 'SAL_50', 'SAL_100', 'SAL_200', 'SAL_500',
+               'TEMP_5av', 'TEMP_50av', 'TEMP_100av', 'TEMP_200av', 'TEMP_500av',
+                "TEMP_5min", "TEMP_50min", "TEMP_100min", "TEMP_200min", "TEMP_500min",
+               "TEMP_5max", "TEMP_50max", "TEMP_100max", "TEMP_200max", "TEMP_500max",
+               "DNC",
+               'BATHY',
+               'log_CHL5', 'log_CHL200') 
+
+# Depths by species to select vars
+depths <- list(
+  "1" = c(100,200), "2" = c(100,200), "3" = c(100,200), "4" = c(5,50), "5" = c(5,50,100), "6" = c(5,50,100), "7" = c(5,50,100,200), "8" = c(100,200), "9" = c(100,200),
+  "10" = c(100,200), "11" = c(5,50,100), "12" = c(5,50,100,200),
+  "13" = c(5,50,100), "14" = c(5,50,100))
+
+# Create vars by species
+species_vars <- lapply(depths, function(d) {
+  c(var_names[!grepl("SAL_|TEMP_", var_names)],
+    grep(paste0("SAL_(", paste(d, collapse="|"), ")$"), var_names, value=TRUE),
+    grep(paste0("TEMP_(", paste(d, collapse="|"), ")(av|min|max)$"), var_names, value=TRUE))
+})
+
+rm(depths)
+```
+
+# Loading species informations and presences period
+```{r}
+species <- read.csv(here::here ("data", "raw_data", "species", "Brazilian_spp.csv"))
+
+#select and rename columns
+species_clean <- species %>% 
+  dplyr::select (SP, Taxonkey, CommonName, validated_names, mean_no_bs)%>% 
+  dplyr::rename (taxon_key = "Taxonkey", 
+          common_name = "CommonName",
+          SN = "validated_names")
+
+start_year = 1984 #1979, 1984, 1989
+end_year = 2020 #2015, 2020, 2025
+
+rm(species)
+```
+
+# Loop to build univariate scams by species with sp = 0.00001 and default k = 8 (or less if error) and plevel = 0.05
+```{r}
+# **UNIVARIATE MODELS**
+# Before fitting the model with the selected environmental variables, we can fit univariate model as follows. We print the summary of the model fit, and look at the fitted curve in the response scale.
+
+# Loop over species
+for (i in seq_len(nrow(species_clean))) {
+  load(here::here("data", "derived_data", "outputs_for_modelling", "PAdata_with_env",
+                  paste0(start_year, "_", end_year),
+                  paste0("PAdata_with_env_SP", i, ".RData")))
+  
+  data <- get(paste0("SP", i, "_data"))
+  
+  plot_dir <- here::here("product", "figures_SCAMs", "univariate", 
+                         paste0(start_year, "_", end_year), paste0("SP", i))
+  dir.create(plot_dir, showWarnings = FALSE, recursive = TRUE)
+  
+  res_dir <- here::here("product", "results_SCAMs", "univariate",
+                        paste0(start_year, "_", end_year), paste0("SP", i))
+
+  model_summary <- data.frame()
+  
+  var_names <- species_vars[[i]] 
+  
+  for (var in var_names) {
+    k_values <- 8:4
+    
+    for (k_try in k_values) {
+      sp_val <- 0.00001
+      
+      formula <- as.formula(paste0("OccStatus ~ s(", var, ", k=", k_try, ", bs='cv')"))
+      
+      model <- tryCatch({
+        scam(formula, family = binomial(link = "logit"), data = data, sp = sp_val)
+      }, error = function(e) NULL)
+      
+      # Skip this k if both attempts failed
+      if (is.null(model)) next
+      
+      # Model summary
+      summary_res <- summary(model)
+      
+      # Create summary dataframe 
+      summary_df <- data.frame(
+        var = var,
+        formula = as.character(formula)[3],
+        k_value = k_try, 
+        sp = summary_res$sp,
+        n = summary_res$n,
+        `p-value` = format(summary_res$s.pv, scientific = TRUE),
+        `r-sq` = summary_res$r.sq,
+        dev_explained = format(summary_res$dev.expl, scientific = FALSE),
+        row.names = NULL)
+      
+      # Append summary to the results dataframe
+      model_summary <- rbind(model_summary, summary_df)
+      
+      # Save the plot
+      png(file.path(plot_dir, paste0(var, "_k", k_try, ".png")),     
+          width = 25, height = 25, units = "cm", res = 300)
+      plotmo(model, level = 0.95, pt.col = 8, main = NULL)
+      title(main = paste0("OccStatus ~ s(", var, ", k=", k_try, ", bs='cv'), sp = ", 
+                          ifelse(is.null(sp_val), "NULL", sp_val)))
+      dev.off()
+    }
+  }
+  
+  dir.create(res_dir, showWarnings = FALSE, recursive = TRUE)
+  
+  write.csv(model_summary,
+            file.path(res_dir, "summary_univariate_models_final.csv"),
+            row.names = FALSE)
+}
+
+```
+
+# Loop to build multivariate scams by species with sp = 0.00001 and default k = 8 (or less if error) and plevel = 0.05
+```{r}
+# Manual screening: run the univariate chunk first, then add a use_var column
+# (1 = retain for multivariate screening; 0 = exclude) to each species' summary CSV.
+# Candidate predictors reported in the manuscript (Results):
+# SP1, SP2, SP3, SP8, SP9, SP10: BATHY, TEMP_200av, SAL_200, log_CHL200, MLD.
+# Other species: BATHY and/or DNC, TEMP_5av, SAL_5, log_CHL5, MLD.
+# Final predictors:
+# SP1:  MLD, SAL_200, TEMP_200av, BATHY
+# SP2:  MLD, SAL_200, TEMP_200av, BATHY, log_CHL200
+# SP3:  MLD, SAL_200, TEMP_200av, BATHY, log_CHL200
+# SP4:  SAL_5, TEMP_5av, DNC, BATHY
+# SP5:  MLD, SAL_5, TEMP_5av, DNC, BATHY, log_CHL5
+# SP6:  SAL_5, TEMP_5av, BATHY
+# SP7:  TEMP_5av, BATHY, log_CHL5
+# SP8:  MLD, SAL_200, TEMP_200av, BATHY, log_CHL200
+# SP9:  MLD, SAL_200, TEMP_200av, BATHY, log_CHL200
+# SP10: MLD, SAL_200, TEMP_200av, BATHY, log_CHL200
+# SP11: MLD, SAL_5, TEMP_5av, DNC, BATHY
+# SP12: SAL_5, TEMP_5av, BATHY
+# SP13: TEMP_5av, BATHY
+
+dir.create(here::here("data", "derived_data", "models_sp00001", paste0(start_year, "_", end_year)), recursive = TRUE, showWarnings = FALSE)
+dir.create(here::here("product", "results_SCAMs", "multivariate", paste0(start_year, "_", end_year)), recursive = TRUE, showWarnings = FALSE)
+dir.create(here::here("product", "figures_SCAMs", "multivariate", paste0(start_year, "_", end_year)), recursive = TRUE, showWarnings = FALSE)
+
+for (i in seq_len(nrow(species_clean))) {
+  # Load species data
+  load(here::here("data", "derived_data", "outputs_for_modelling", "PAdata_with_env",
+                  paste0(start_year, "_", end_year),
+                  paste0("PAdata_with_env_SP", i, ".RData")))
+  data <- get(paste0("SP", i, "_data"))
+  
+  # Load variable summary and filter selected vars
+  summary_path <- here::here("product", "results_SCAMs", "univariate",
+                             paste0(start_year, "_", end_year),
+                             paste0("SP", i), "summary_univariate_models_final.csv")
+  summary_vars <- read.csv(summary_path)
+  
+  selected_vars <- summary_vars %>%
+    filter(use_var == 1) %>% 
+    distinct(var) %>% 
+    pull(var)
+  
+  for (k_try in 8:4) {
+    model_res <- try(modsel.scam(
+      basef = "OccStatus ~ 1",
+      vars = selected_vars,
+      dat = data,
+      k = k_try, 
+      sp = 0.00001,
+      vmax = NULL,
+      plevel = 0.05,
+      aic.tol = 2), silent = TRUE)
+    
+    if (class(model_res) == "try-error") {
+      print(paste("Model selection failed for species SP", i, "with k =", k_try))
+      next
+    }
+    
+    print(paste("Model selection succeeded for species SP", i, "with k =", k_try))
+    
+    assign(paste0("model_SP", i, "_k", k_try), model_res)
+    
+    # Save full model object
+    save(list = paste0("model_SP", i, "_k", k_try),
+         file = here::here("data", "derived_data", "models_sp00001",
+                           paste0(start_year, "_", end_year),
+                           paste0("model_SP", i, "_k", k_try, ".RData")))
+
+    # Save summary of final model
+    final_model <- model_res$smod[[length(model_res$smod)]]
+    capture.output(summary(final_model),
+                   file = here::here("product", "results_SCAMs", "multivariate",
+                                     paste0(start_year, "_", end_year),
+                                     paste0("SP", i, "_k", k_try, "_summary_multivariate_model.txt")))
+
+    # Save diagnostic check
+    png(filename = here::here("product", "figures_SCAMs", "multivariate",
+                              paste0(start_year, "_", end_year),
+                              paste0("SP", i, "_k", k_try, "_scam_check.png")),
+        width = 25, height = 25, units = "cm", res = 300)
+    old.par <- par(mfrow = c(2, 2))
+    scam.check(final_model)
+    par(old.par)
+    dev.off()
+    
+    # Save plotmo plot
+    png(filename = here::here("product", "figures_SCAMs", "multivariate",
+                              paste0(start_year, "_", end_year),
+                              paste0("SP", i, "_k", k_try, "_multivariate_model.png")),
+        width = 25, height = 25, units = "cm", res = 300)
+    plotmo(final_model, level = 0.95, pt.col = 8)
+    dev.off()
+
+    # Save selected variables, AICs, and deviance explained
+    model_metrics <- data.frame(
+      Variable = c("NULL", model_res$svars),
+      AIC = sapply(model_res$smod, AIC),
+      Dev_explained = sapply(model_res$smod, function(x) summary(x)$dev.expl),
+      k_value = k_try)
+
+    write.csv(model_metrics,
+              file = here::here("product", "results_SCAMs", "multivariate",
+                                paste0(start_year, "_", end_year),
+                                paste0("SP", i, "_k", k_try, "_model_selection_metrics.csv")),
+              row.names = FALSE)
+
+    # Save formulas of each step
+    model_formulas <- lapply(model_res$smod, formula)
+    capture.output(model_formulas,
+                   file = here::here("product", "results_SCAMs", "multivariate",
+                                     paste0(start_year, "_", end_year),
+                                     paste0("SP", i, "_k", k_try, "_model_formulas.txt")))
+  }
+}
+```

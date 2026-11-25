@@ -1,0 +1,217 @@
+---
+title: "Models validation"
+author: "Júlia Petroski Olher based on script of Mireia Valle and L. Ibaibarriaga of 11/2/2022"
+date: "18/04/2025" 
+output: html_document
+editor_options: 
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+knitr::opts_knit$set(root.dir = rprojroot::find_rstudio_root_file()) # to set up the root directory to the R project path. otherwise knitr uses the path of the markdown document as root directory
+```
+
+# Loading required libraries
+```{r}
+library(scam)
+#library(mgcv)
+library(plotmo)
+library(sf) #library(rgdal)
+library(ggplot2)
+library(dplyr)
+library(fields) #imageplot
+library(maps) #map world
+library(raster)
+library(RColorBrewer)#color palette
+library(tidyverse)
+library(R.utils) #loadToEnv
+library(readxl)
+library(here)
+
+#SDMTools - install RTools and follow: https://cran.r-project.org/bin/windows/Rtools/
+#install.packages("remotes")
+#remotes::install_version("SDMTools", "1.1-221.2")
+library(SDMTools)
+library(dismo)
+
+#plots
+library(ggplot2)
+library(ggpubr) #theme_pubclean
+library(hrbrthemes) # theme_ipsum
+```
+
+# Loading species informations and presences period
+```{r}
+species <- read.csv(here::here ("data", "raw_data", "species", "Brazilian_spp.csv"))
+
+#select and rename columns
+species_clean <- species %>% 
+  dplyr::select(SP, Taxonkey, CommonName, validated_names, mean_no_bs) %>% 
+  dplyr::filter(SP != "14") %>% 
+  dplyr::rename(
+    taxon_key = Taxonkey, 
+    common_name = CommonName,
+    SN = validated_names)
+
+start_year = 1984 #1979, 1984, 1989
+end_year = 2020 #2015, 2020, 2025
+
+rm(species)
+
+# Final k values used in the manuscript (SP1-SP13).
+selected_k <- c(SP1 = 6, SP2 = 6, SP3 = 6, SP4 = 6, SP5 = 5, SP6 = 4, SP7 = 4,
+                SP8 = 6, SP9 = 6, SP10 = 7, SP11 = 4, SP12 = 4, SP13 = 4)
+```
+
+# Source the function for forward selection of the variables developed by libaibarriaga criterium: AIC and pvalue
+
+```{r}
+source(here::here ("scripts", "04_SCGAMs","function_scam_selection_optimized.R"))
+```
+
+# THRESHOLD SELECTION ------------------------
+#Create a df to save myoptim threshold max sensitivity + specificity results
+```{r}
+validation_summary <-matrix(NA, ncol = 7, nrow = 13)
+```
+
+```{r}
+for(i in 1:nrow(species_clean)) {
+  set.seed(1)
+  validation_summary <-matrix(NA, ncol = 7, nrow = 13)
+  print(paste0("Working on SP:", i))
+
+  #Load species PAdata_enviroment
+  load(here::here("data", "derived_data", "outputs_for_modelling", 
+            "PAdata_with_env", paste0(start_year, "_", end_year), 
+            paste0("PAdata_with_env_SP", i, ".RData")))
+
+  dat <- get(paste0("SP", i, "_data"))
+
+  #Load SCAM model
+  k_model <- selected_k[[paste0("SP", i)]]
+  obj <- load(here::here("data", "derived_data", "models_sp00001",
+                        paste0(start_year, "_", end_year),
+                        paste0("model_SP", i, "_k", k_model, ".RData")))
+
+  res <- get(obj)
+
+  scgam <- res$smod[[length(res$smod)]]
+  v_summary <- summary(scgam)
+
+  # Isolate the formula
+  formula <- v_summary[["formula"]]
+
+  # Predict 
+  scgam.pred <- predict(scgam, newdata=dat, type="response")
+
+  # Add the prediction to the table
+  dat$scgam.pred <- as.vector(scgam.pred)
+  head(dat)
+
+  ## Optimizing the threshold probability
+  obs <- dat$OccStatus
+  predSCGAM_P <- dat$scgam.pred
+
+  # Threshold optimizing
+  myoptim <- optim.thresh(obs, predSCGAM_P)
+  myoptim
+
+  # Select the threshold that maximizes the sum of sensitivity and specificity (Jimenez-Valverde and Lobo, 2017)
+  myThreshold <- as.numeric((myoptim[["max.sensitivity+specificity"]])) 
+
+  # In case the result is a range (instead of a single value), we select the mean value of the range 
+  # myThreshold <- max (myThreshold)
+  if(length(myThreshold)>1){
+    print(paste("Note that the threshold is the mean of the range:", myThreshold))
+    myThreshold <- mean(myThreshold) 
+  } 
+
+  # Accuracy values with all observations
+  accuracy_values <- accuracy(obs, predSCGAM_P, threshold = myThreshold)
+  accuracy_values$AUC <- SDMTools::auc(obs, predSCGAM_P)
+
+  # save results to a table
+  AUC <- accuracy_values$AUC
+  Omision <- accuracy_values$omission.rate
+  sensitivity <- accuracy_values$sensitivity
+  specificity <- accuracy_values$specificity
+  Prop.Corr <- accuracy_values$prop.correct
+  Threshold <- accuracy_values$threshold
+
+  # add mean values to the validation summary table for species
+  validation_summary[i,]<-c(paste0("SP",i),
+                            Threshold,
+                            AUC,
+                            Omision,
+                            sensitivity,
+                            specificity,
+                            Prop.Corr)
+
+  # create confusion matrix with all observations
+  confusion.matrix(obs, predSCGAM_P, threshold=myThreshold)
+
+  #K-FOLD VALIDATION
+  # Generating K Groups of presences for 5-fold cross-validation
+  k <- 5 # Number of groups
+
+  # Generate groups
+  groups <- kfold(dat, k, by = dat$OccStatus)
+
+  # The model is run for each of the 5 random subset (with a 20% of the observations) and indicators are then computed using the remaining 80% of the observations. Indicators are the averaged across folds.
+  # Initialise the confusion matrix and the accuracy table: 
+  myCM <- NULL 
+  myACC <- NULL
+
+  # Loop for each group k
+  for (j in 1:k) {
+    print(paste("Results k-fold validation: group ", j))
+
+    # Preparation of  Training Sites
+    p_Training <- dat[groups != j, ]
+
+    # Model fit
+    sp <- scgam$sp
+    selected_model.sp.j <- scam(formula,
+        family = binomial(link = "logit"),
+        dat = p_Training, sp = c(sp))
+
+    # Predict Model
+    p_validacion <- dat[groups == j, ]
+
+    selected_model.sp.j.pred <- predict(selected_model.sp.j,
+        newdata = p_validacion, type = "response")
+    p_validacion$Pred <- selected_model.sp.j.pred
+
+    # Confussion matrix and accuracy table for fold j
+    obs <- p_validacion$OccStatus
+    predSCGAM <- p_validacion$Pred
+    myCM <- rbind(myCM, as.numeric(confusion.matrix(obs,
+        predSCGAM, threshold = myThreshold)))
+    myACC <- rbind(myACC, accuracy(obs, predSCGAM,
+        threshold = myThreshold))
+    myACC$AUC[nrow(myACC)] <- SDMTools::auc(obs, predSCGAM)
+  }
+
+  validation_summary <- cbind(Threshold = myThreshold,
+                              mean_AUC = mean(myACC$AUC), mean_Omision = mean(myACC$omission.rate),
+                              mean_sensitivity = mean(myACC$sensitivity),
+                              mean_specificity = mean(myACC$specificity),
+                              mean_Prop.Corr = mean(myACC$prop.correct))
+
+  write.csv(validation_summary, file = here::here("data", "derived_data",
+                                            "models_sp00001",
+                                            paste0(start_year, "_", end_year),
+                                            "validation",
+                                            paste0("validation_summary_SP", i, ".csv")), row.names=F)
+
+  save(validation_summary, 
+       file = here::here("data", "derived_data", 
+                   "models_sp00001",
+                   paste0(start_year, "_", end_year),
+                   "validation", 
+                   paste0("validation_summary_SP", i, ".RData")))
+
+} #End of loop for i (species)
+```

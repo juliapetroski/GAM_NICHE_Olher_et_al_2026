@@ -1,0 +1,225 @@
+---
+title: "00_extract_env_to_PA"
+author: "Julia Petroski Olher based on GAM-NICHE Course and the script from Leire Ibairriaga & Mireia Valle of 2022-07-18"
+date: "2025-04-14"
+output: html_document
+editor_options: 
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Script information
+This script extracts environmental variables from the rasters to the occurrences
+
+# Load libraries
+```{r}
+library(raster)      # package for raster manipulation
+library(here)
+library(dplyr)
+library(sf)          #library(rgdal) #mapping
+library(ggplot2)
+library(tidyverse)
+```
+
+```{r}
+#Loading environmental variables that are in a rasterStack
+
+model_name <- "Hindcast"
+mylayers <-stack(here::here("data", "derived_data", "outputs_for_modelling", "variables", "combined_variables", paste0("environmental_stack_", model_name, ".tif")))
+
+var_names <- c('MLD',
+               "CHL_5", "CHL_200",
+               'N3_5', 'N3_200',
+               'SAL_5', 'SAL_50', 'SAL_100', 'SAL_200', 'SAL_500',
+               'TEMP_5av', 'TEMP_50av', 'TEMP_100av', 'TEMP_200av', 'TEMP_500av',
+                "TEMP_5min", "TEMP_50min", "TEMP_100min", "TEMP_200min", "TEMP_500min",
+               "TEMP_5max", "TEMP_50max", "TEMP_100max", "TEMP_200max", "TEMP_500max",
+               "DNC",
+               'BATHY',
+               'log_CHL5', 'log_CHL200') 
+  
+names(mylayers) <- var_names
+#summary(mylayers)
+```
+
+# Load species list 
+```{r}
+species <- read.csv(here::here ("data", "raw_data", "species", "Brazilian_spp.csv"))
+
+#select and rename columns
+species_clean <- species %>% 
+  dplyr::select (SP, Taxonkey, CommonName, validated_names, mean_no_bs)%>% 
+  dplyr::rename (taxon_key = "Taxonkey", 
+          common_name = "CommonName",
+          SN = "validated_names")
+
+start_year = 1984 #1979, 1984, 1989
+end_year = 2020 #2015, 2020, 2025
+
+dir.create(here::here("data", "derived_data", "outputs_for_modelling", "PAdata_with_env", paste0(start_year, "_", end_year)), recursive = TRUE, showWarnings = FALSE)
+dir.create(here::here("product", "figures_occurences", "04. PA_environmental", paste0(start_year, "_", end_year)), recursive = TRUE, showWarnings = FALSE)
+```
+
+#Load presence/ausence data and loop for extraction of environmental data
+```{r}
+for (i in 1:nrow(species_clean)) {
+  load(here::here("data", "derived_data", "02_create_pseudoabsences", 
+                  paste0(start_year,"_",end_year),
+                  paste0("PAdata_SP", i, ".RData")))
+  # Extract environmental data 
+  # we can extract the environmental data associated to each of the species data points using the function `extract` from the `raster` package. In the GAM-NICHE course the method employed is `bilinear` that returns the interpolated value from the four nearest raster cells. But here I (Julia) am using the simple method (exact value), since we already have a good resolution in the cells.
+  
+  coords <- st_coordinates(PAdata)
+  raster_ex <- raster::extract(x = mylayers, y = coords,
+                               method = "simple", na.rm = TRUE, df = TRUE)
+
+  var_names <- c('MLD',
+               "CHL_5", "CHL_200",
+               'N3_5', 'N3_200',
+               'SAL_5', 'SAL_50', 'SAL_100', 'SAL_200', 'SAL_500',
+               'TEMP_5av', 'TEMP_50av', 'TEMP_100av', 'TEMP_200av', 'TEMP_500av',
+                "TEMP_5min", "TEMP_50min", "TEMP_100min", "TEMP_200min", "TEMP_500min",
+               "TEMP_5max", "TEMP_50max", "TEMP_100max", "TEMP_200max", "TEMP_500max",
+               "DNC",
+               'BATHY',
+               'log_CHL5', 'log_CHL200') 
+
+  names(mylayers) <- var_names
+  colnames(raster_ex)[-1] <- names(mylayers)
+  head(raster_ex)
+  
+  # We merge the presence/pseudo-absence data and the environmental data: 
+  data <- cbind(PAdata, raster_ex)
+  
+  # We can conduct some quick checks on the new dataset:  
+  dim(data)
+  #str(data)
+  #head(data)
+  #summary(data)
+  
+  # we remove some columns because pseudoabsences miss this info
+  data <- data %>% 
+    dplyr::select(-c(bathymetry_corrected, negative_depth))
+  
+  data <- data %>%
+    dplyr::rename(Species = scientificName, OccStatus = occurrenceStatus)
+  
+  # We remove the points with NA's (but it shouldn't have any, verify):
+  data <- data %>% na.omit()
+  
+  # We check again the dataset:
+  dim(data)
+  #summary(data) 
+  
+  # Salving shp to open in QGIS
+  st_write(data, here::here("product", "figures_occurences", "04. PA_environmental", paste0(start_year, "_", end_year), paste0("SP_", i, "_PA_environmental.gpkg")), delete_layer = TRUE)
+  
+  # Give the proper name
+  assign(paste0("SP", i, "_data"), data)
+  
+  # We save this dataset in a local file to work on it in subsequent steps. 
+  save(list = paste0("SP", i, "_data"),
+       file = here::here("data", "derived_data", "outputs_for_modelling", 
+                         "PAdata_with_env", paste0(start_year, "_", end_year), 
+                         paste0("PAdata_with_env_SP", i , ".RData")))
+}
+```
+
+#Plots PA data vs environmental variables.
+```{r}
+for (i in 1:nrow(species_clean)) {
+  # Load the dataset for the species
+  load(here::here("data", "derived_data", "outputs_for_modelling", 
+                  "PAdata_with_env", paste0(start_year,"_", end_year), 
+                  paste0("PAdata_with_env_SP", i , ".RData")))
+
+  # Check the structure of the loaded data 
+  str(get(paste0("SP", i, "_data")))  
+
+  # Extract the specific species data
+  data <- get(paste0("SP", i, "_data"))
+  
+  data_coords <- st_coordinates(data)
+  data$LON <- data_coords[, 1]  # Longitude (X coordinate)
+  data$LAT <- data_coords[, 2]  # Latitude (Y coordinate)
+  data <- st_drop_geometry(data)
+  
+  # Create a temporary dataset for the first variables
+  tmp1 <- data[, c("LON", "LAT", "MLD", "CHL_5", "CHL_200", "N3_5", "N3_200", 
+                   "SAL_5", "SAL_50", "SAL_100", "SAL_200", "SAL_500")]
+  
+  tmp1$OccStatus <- data$OccStatus
+  
+  # Reshape the first variables from wide to long format
+  tmp1 <- pivot_longer(data = tmp1, cols = -c(OccStatus))
+
+  # Violin plot for the first variables
+  ggplot(data = tmp1, aes(x = factor(OccStatus), y = value, fill = factor(OccStatus), 
+                         group = factor(OccStatus))) + 
+    geom_violin(alpha = 0.4) +
+    geom_boxplot(fill = "white", width = 0.3) +
+    facet_wrap(~name, scales = "free") +
+    theme_bw() +
+    theme(legend.position = "bottom", legend.background = element_rect(fill = "white", colour = NA))
+
+  # Save the violin plot for the first variables
+  ggsave(filename = here::here("product", "figures_occurences", "04. PA_environmental", 
+                               paste0(start_year, "_", end_year), paste0("SP_", i, "_env_plot_occ_violin_1_new.png")), 
+         width = 16, height = 12)
+
+  # Density plot for the first variables
+  ggplot(data = tmp1, aes(x = value, fill = factor(OccStatus), group = factor(OccStatus))) + 
+    geom_density(lwd = 0.5, alpha = 0.4) +
+    facet_wrap(~name, scales = "free") +
+    theme_bw() +
+    theme(legend.position = "bottom", legend.background = element_rect(fill = "white", colour = NA))
+  
+  # Save the density plot for the first variables
+  ggsave(filename = here::here("product", "figures_occurences", "04. PA_environmental", 
+                               paste0(start_year, "_", end_year), paste0("SP_", i, "_env_plot_occ_density_1_new.png")), 
+         width = 16, height = 12)
+
+  # Create a temporary dataset for the remaining variables
+  tmp2 <- data[, c("TEMP_5av", "TEMP_50av", "TEMP_100av", "TEMP_200av", "TEMP_500av", 
+                   "TEMP_5min", "TEMP_50min", "TEMP_100min", "TEMP_200min", "TEMP_500min", 
+                   "TEMP_5max", "TEMP_50max", "TEMP_100max", "TEMP_200max", "TEMP_500max", 
+                   "DNC",
+                   "BATHY",
+                   "log_CHL5", "log_CHL200")]
+    
+  tmp2$OccStatus <- data$OccStatus
+  
+  # Reshape the remaining variables from wide to long format
+  tmp2 <- pivot_longer(data = tmp2, cols = -c(OccStatus))
+
+  # Violin plot for the remaining variables
+  ggplot(data = tmp2, aes(x = factor(OccStatus), y = value, fill = factor(OccStatus), 
+                         group = factor(OccStatus))) + 
+    geom_violin(alpha = 0.4) +
+    geom_boxplot(fill = "white", width = 0.2) +
+    facet_wrap(~name, scales = "free") +
+    theme_bw() +
+    theme(legend.position = "bottom", legend.background = element_rect(fill = "white", colour = NA))
+
+  # Save the violin plot for the remaining variables
+  ggsave(filename = here::here("product", "figures_occurences", "04. PA_environmental", 
+                               paste0(start_year, "_", end_year), paste0("SP_", i, "_env_plot_occ_violin_2_new.png")), 
+         width = 16, height = 12)
+
+  # Density plot for the remaining variables
+  ggplot(data = tmp2, aes(x = value, fill = factor(OccStatus), group = factor(OccStatus))) + 
+    geom_density(lwd = 0.5, alpha = 0.4) +
+    facet_wrap(~name, scales = "free") +
+    theme_bw() +
+    theme(legend.position = "bottom", legend.background = element_rect(fill = "white", colour = NA))
+  
+  # Save the density plot for the remaining variables
+  ggsave(filename = here::here("product", "figures_occurences", "04. PA_environmental", 
+                               paste0(start_year, "_", end_year), paste0("SP_", i, "_env_plot_occ_density_2_new.png")), 
+         width = 16, height = 12)
+}
+```
+

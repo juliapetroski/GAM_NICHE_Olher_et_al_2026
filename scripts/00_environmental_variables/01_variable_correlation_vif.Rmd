@@ -1,0 +1,216 @@
+---
+title: "01_variable_correlation_vif"
+author: "Júlia Petroski Olher"
+date: "2025-04-07"
+output: html_document
+editor_options: 
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+# Script information
+
+With this script we assess the correlation between environmental variables and the Variance Inflation Factor (VIF)
+
+# Loading required libraries
+
+```{r}
+library(raster)       # for raster operations
+library(here)         # for reproducible workflows
+library(sp)           # for spatial operations
+library(HH)           # for VIF (Variance Inflation Factor) calculations
+library(corrplot)     # for correlation plots
+```
+
+# Define model name
+```{r}
+correlation_model <- "Hindcast" # Model used for correlation and VIF
+model_names <- c("Hindcast", "CNRM_hist", "GFDL_hist",
+                 "SSP1_2040s_CNRM", "SSP1_2060s_CNRM", "SSP3_2040s_CNRM", "SSP3_2060s_CNRM",
+                 "SSP1_2040s_GFDL", "SSP1_2060s_GFDL", "SSP3_2040s_GFDL", "SSP3_2060s_GFDL")
+```
+
+# Defining Paths and Parameters
+```{r}
+var_vector <- c(rep('MLD_interpolated',1),
+                rep('CHL_interpolated',2),
+                rep('N3_interpolated',2),
+                rep('SAL_interpolated',5),
+                rep('TEMP_interpolated',15),
+                rep('DNC',1),
+                rep('BATHY',1)) 
+
+nemoersem_folderpath <- here::here("data", "derived_data", "outputs_for_modelling", "variables", "NEMO-ERSEM")
+
+mld_folderpath <- file.path(nemoersem_folderpath,'MLD_interpolated')
+
+bathy_folderpath <- here::here("data", "derived_data", "outputs_for_modelling", "variables", "BATHY")
+
+DNC_folderpath <- here::here("data", "derived_data", "outputs_for_modelling", "variables", "DNC")
+
+var_filenames <- c(rep('annual_mean_mld_raster.tif',1),
+                  rep('annual_mean_chlorophyll_raster.tif',2),
+                  rep('annual_mean_nitrate_raster.tif',2),
+                  rep('annual_mean_salinity_raster.tif',5),
+                  rep('annual_mean_temperature_raster.tif',5),
+                  rep('mean_annual_min_temperature_raster.tif',5),
+                  rep('mean_annual_max_temperature_raster.tif',5),
+                  rep('DNC_res_0.05.tif', 1),
+                  rep('bathy_Atl_res_0.05.tif',1))
+
+var_names <- c('MLD',
+               'CHL_05', 'CHL_05_200',
+               'N3_05', 'N3_05_200',
+               'SAL_05', 'SAL_05_50', 'SAL_05_100', 'SAL_05_200', 'SAL_05_500',
+               'TEMP_05_mean', 'TEMP_05_50_mean', 'TEMP_05_100_mean', 'TEMP_05_200_mean', 'TEMP_05_500_mean',
+               'TEMP_05_min', 'TEMP_05_50_min', 'TEMP_05_100_min', 'TEMP_05_200_min', 'TEMP_05_500_min',
+               'TEMP_05_max', 'TEMP_05_50_max', 'TEMP_05_100_max', 'TEMP_05_200_max', 'TEMP_05_500_max',
+               'DNC',
+               'BATHY') 
+
+depth_folders <- c('0.5m', '0.5-200m',
+                   '0.5m', '0.5-200m',
+                   '0.5m', '0.5-50m', '0.5-100m', '0.5-200m', '0.5-500m',
+                   '0.5m', '0.5-50m', '0.5-100m', '0.5-200m', '0.5-500m',
+                   '0.5m', '0.5-50m', '0.5-100m', '0.5-200m', '0.5-500m',
+                   '0.5m', '0.5-50m', '0.5-100m', '0.5-200m', '0.5-500m')
+
+var_df <- data.frame("var" = var_vector,
+                     "var_name" = var_names,
+                     "file_name" = var_filenames)
+
+
+```
+
+# Processing each variable
+```{r}
+output_path <- here("data", "derived_data", "outputs_for_modelling", "variables", "combined_variables")
+dir.create(output_path, recursive = TRUE, showWarnings = FALSE)
+stopifnot(correlation_model %in% model_names)
+
+for (model_name in model_names) {
+  var_df$var_path <- c('temp')
+  var_df$var_path[1] <-  file.path(mld_folderpath,model_name, var_df$file_name[1]) #MLD path
+  var_df$var_path[2:25] <-  file.path(nemoersem_folderpath,var_df$var[2:25], model_name, depth_folders, var_df$file_name[2:25]) #other vars paths
+  var_df$var_path[26] <-  file.path(DNC_folderpath,var_df$file_name[26]) #DNC path
+  var_df$var_path[27] <-  file.path(bathy_folderpath,var_df$file_name[27]) #bathy path
+
+  file.exists(var_df$var_path)
+
+  layers <- list()
+
+  for (i in 1:nrow(var_df)) {
+    r <- raster(var_df$var_path[i])  # Load first match
+    names(r) <- var_df$var_name[i]     # Name raster layer as variable name
+    layers[[length(layers) + 1]] <- r
+  }
+
+  #####
+  stack <- brick(stack(layers))
+
+  ## Applying log(CHL) + 1 for the chlorophyll columns
+  chl_05_log <- log1p(stack[["CHL_05"]])
+  names(chl_05_log) <- "log_CHL_05"
+
+  chl_05_200_log <- log1p(stack[["CHL_05_200"]])
+  names(chl_05_200_log) <- "log_CHL_05_200"
+
+  ## Add log(chl) in the stack
+  stack <- addLayer(stack, chl_05_log, chl_05_200_log)
+
+  names(stack)
+  i <- which(!is.na(values(stack[["CHL_05"]]))) [1]
+  values(stack[["CHL_05"]])[i]
+  values(stack[["log_CHL_05"]])[i]
+
+  rm(layers, r)
+
+  writeRaster(stack,
+              filename = file.path(output_path, paste0("environmental_stack_", model_name, ".tif")),
+              format = "GTiff",
+              overwrite = TRUE,
+              options = c("INTERLEAVE=BAND", "COMPRESS=LZW"))
+
+  if (model_name == correlation_model) correlation_stack <- stack
+}
+
+model_name <- correlation_model
+stack <- correlation_stack
+```
+
+#Correlation and VIF analysis. Saving the final stack
+```{r}
+# Convert the RasterBrick to a data frame for analysis
+stack_df <- as.data.frame(stack)
+summary(stack_df)
+ 
+# Get the names of the variables from the RasterBrick
+var_names <- names(stack)
+ 
+# Correlation test and plot
+stack_df_noNA <- stack_df[complete.cases(stack_df), ] # Complete cases across the retained layers (pH excluded)
+summary(stack_df_noNA)
+rm(stack_df)
+
+# Select variables for this VIF/correlation run
+vars_selected <- c(
+  "MLD",
+  "log_CHL_05_200",
+  "N3_05_200",
+  "SAL_05_200",
+  "TEMP_05_200_mean",
+  "DNC",
+  "BATHY")
+
+var_labels <- c(
+  MLD = "Mixed layer depth",
+  log_CHL_05_200 = "Chlorophyll-a",
+  N3_05_200 = "Nitrate",
+  SAL_05_200 = "Salinity",
+  TEMP_05_200_mean = "Temperature",
+  DNC = "Distance to coast",
+  BATHY = "Bathymetry")
+
+stack_df_sel <- stack_df_noNA[, vars_selected]
+colnames(stack_df_sel) <- var_labels[vars_selected]
+
+cor_matrix <- cor(stack_df_sel)    # Compute correlation matrix
+cor_test <- cor.mtest(stack_df_sel, conf.level = 0.95)
+
+# Table of highly correlated variable pairs
+cor_threshold <- 0.7
+ 
+cor_pairs <- as.data.frame(as.table(cor_matrix))
+names(cor_pairs) <- c("Var1", "Var2", "Correlation")
+cor_pairs <- cor_pairs[cor_pairs$Var1 != cor_pairs$Var2, ]
+cor_pairs <- cor_pairs[!duplicated(t(apply(cor_pairs[, 1:2], 1, sort))), ]
+cor_pairs <- cor_pairs[abs(cor_pairs$Correlation) >= cor_threshold, ]
+cor_pairs <- cor_pairs[order(abs(cor_pairs$Correlation), decreasing = TRUE), ]
+
+# Plot the correlation matrix
+png(filename = here("data/derived_data/outputs_for_modelling/variables/combined_variables",
+                     paste0("correlation_matrix_", model_name, "_", paste(vars_selected, collapse = "_"), ".png")),
+     width = 3000, height = 3000, res = 300)
+
+corrplot(cor_matrix, p.mat = cor_test$p, method = 'circle', type = 'lower',
+          insig = 'blank', addCoef.col = 'black', number.cex = 0.8,
+          order = 'AOE', diag = FALSE, tl.col = "black")
+ 
+dev.off()
+
+# Variance Inflation Factor (VIF)
+##VIF equal to 1 = variables are not correlated
+##VIF between 1 and 5 = variables are moderately correlated
+##VIF greater than 5 = variables are highly correlated
+vif_results <- vif(stack_df_sel)  
+sort(vif_results)
+
+# Save results
+write.csv(cor_matrix, file.path(output_path, paste0("correlation_", model_name, "_selected.csv")))
+write.csv(cor_pairs, file.path(output_path, paste0("correlated_pairs_", model_name, "_selected.csv")), row.names = FALSE)
+write.csv(vif_results, file.path(output_path, paste0("vif_", model_name, "_0_selected.csv")))
+
+```

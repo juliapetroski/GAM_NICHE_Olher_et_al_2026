@@ -1,0 +1,178 @@
+---
+title: "plotmo_scams"
+author: "Júlia Petroski Olher based on script from Mireia Valle of 10/2/2022"
+date: "18/04/2025"
+output: html_document
+editor_options: 
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+# Loading required libraries
+```{r}
+library(scam)
+#library(mgcv)
+library(plotmo)
+library(sf)
+#library(rgdal)
+library(ggplot2)
+library(dplyr)
+library(fields) #imageplot
+library(maps) #map world
+library(raster)
+library(RColorBrewer)#color palette
+library(tidyverse)
+library(readxl)
+library(dismo)
+library(R.utils)
+library(here)
+library(tidyr)
+
+#SDMTools - install RTools and follow: https://cran.r-project.org/bin/windows/Rtools/
+#install.packages("remotes")
+#remotes::install_version("SDMTools", "1.1-221.2")
+library(SDMTools)
+```
+
+# Loading species informations and presences period
+
+```{r}
+species <- read.csv(here::here ("data", "raw_data", "species", "Brazilian_spp.csv"))
+
+#select and rename columns
+species_clean <- species %>% 
+  dplyr::select(SP, Taxonkey, CommonName, validated_names, mean_no_bs) %>% 
+  dplyr::filter(SP != "14") %>% 
+  dplyr::rename(
+    taxon_key = Taxonkey, 
+    common_name = CommonName,
+    SN = validated_names)
+
+start_year = 1984 #1979, 1984, 1989
+end_year = 2020 #2015, 2020, 2025
+
+rm(species)
+
+# Final k values used in the manuscript (SP1-SP13).
+selected_k <- c(SP1 = 6, SP2 = 6, SP3 = 6, SP4 = 6, SP5 = 5, SP6 = 4, SP7 = 4,
+                SP8 = 6, SP9 = 6, SP10 = 7, SP11 = 4, SP12 = 4, SP13 = 4)
+```
+
+#Potential explanatory variables (as included for model selection):
+
+```{r}
+# All environmental vars
+var_names <- c('MLD',
+               'SAL_5',  'SAL_200', 
+               'TEMP_5av', 'TEMP_200av', 
+               "DNC",
+               'BATHY',
+               'log_CHL5', 'log_CHL200') 
+```
+
+#Create an empty df to save the results from the scams
+
+```{r}
+scams_13spp <- as.data.frame(matrix(NA, ncol = 5 + 2 * length(var_names), nrow = 13))
+
+open_plot <- function(plot_id, n_spp) {
+  png(here::here(
+    "product", "results_SCAMs", "multivariate",
+    paste0(start_year, "_", end_year),
+    paste0("plotmo_species_", plot_id, ".png")),
+    width = 20,
+    height = n_spp * 3,
+    units = "in",
+    res = 900)
+
+  layout(matrix(seq_len(n_spp * 7),
+    nrow = n_spp,
+    ncol = 7,
+    byrow = TRUE),
+    widths = c(0.3, rep(1, 6)))
+
+  par(
+    mar = c(2.2, 2, 2, 2),
+    oma = c(1, 0, 1, 0),
+    cex.axis = 1.5,
+    cex.lab = 1.5,
+    cex.main = 1.5)
+
+}
+```
+
+#Loop to create and save plotmo figures and summaries for each species and chi.sq tables
+
+```{r}
+for(i in 1:nrow(species_clean)) {
+  if (i == 1) open_plot("1_7", 7)
+  if (i == 8) {
+    dev.off()
+    open_plot("8_13", 6)
+  }
+
+  k_model <- selected_k[[paste0("SP", i)]]
+  obj <- load(here::here("data", "derived_data", "models_sp00001",
+                        paste0(start_year, "_", end_year),
+                        paste0("model_SP", i, "_k", k_model, ".RData")))
+
+  res <- get(obj)
+  
+  v_summary<-summary(res$smod[[length(res$smod)]])
+  s1<-v_summary$r.sq
+  s2<-v_summary$dev.expl
+  n_occ <- v_summary[["n"]]/2
+  model <- res$smod[[length(res$smod)]]
+  var.incl <- res$svars
+  chisq <- as.numeric(v_summary[["chi.sq"]])
+
+  vars_full <- rep(NA, length(var_names))
+  names(vars_full) <- var_names
+  vars_full[var.incl] <- 1
+
+  chisq_full <- rep(NA, length(var_names))
+  names(chisq_full) <- var_names
+  chisq_full[var.incl] <- chisq
+  
+  plot.new()
+  text(0.5, 0.5, paste0("SP", i), srt = 90, cex = 2, font = 2)
+
+  plotmo(model, level = 0.95, pt.col = 8, do.par = FALSE)
+
+  n_missing <- 6 - length(var.incl)
+  if (n_missing > 0) {
+    for (j in seq_len(n_missing)) {
+      plot.new()
+    }
+  }
+
+  scgam <- res$smod[[length(res$smod)]]
+  {
+    sink(here::here("data", "derived_data" , "models_sp00001", 
+                    paste0(start_year, "_", end_year),
+                    "summaries", paste0("summary_SP",i, ".txt")))
+      print(summary(scgam))
+    sink()
+  }
+
+  scams_13spp[i, ] <- c(paste0("SP", i),
+    species_clean$SN[i],
+    s1,
+    s2,
+    n_occ,
+    vars_full,
+    chisq_full)
+}
+
+dev.off()
+
+names(scams_13spp) <- c("SP", "SN", "r.sq", "dev.expl", "n_occ",
+                        var_names, paste0("chisq_", var_names))
+
+write.csv(scams_13spp, file=here::here ("data", "derived_data" , "models_sp00001", 
+                                        paste0(start_year, "_", end_year), 
+                                        "summary_scams_13spp.csv"))
+```

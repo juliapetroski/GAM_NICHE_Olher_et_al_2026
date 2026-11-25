@@ -1,0 +1,274 @@
+---
+title: "Cleaning_species_occurrence_data"
+author: "Julia Petroski based on script from Mireia Valle from 22/7/2021"
+date: "27/3/2025"
+output: html_document
+editor_options: 
+  chunk_output_type: console
+---
+
+This RMarkdown reads the occurrence data we have downloaded from GBIF/OBIS and mutates occurrenceStatus levels given value of 1 to occurrences and 0 to absences. Then it only saves the occurrences for each species. We also remove outliers from the species occurrence data manually and based on distance.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+# Loading required libraries
+```{r}
+library (here) #enable easy file referencing 
+library(dplyr) #data cleaning
+library(data.table)
+library(ggplot2) #plotting
+library(cowplot) #plotting more than one plot
+library(sf) #library(rgeos) #mapping
+library(sp) #mapping
+#library(rgdal) #mapping
+library(maptools) #mapping
+library(plyr) #mapping
+library(dplyr)
+library(tidyverse)
+library(readxl)
+library(RColorBrewer)# plots
+library(CoordinateCleaner)
+library(terra)
+```
+
+# Reading species list
+```{r}
+species <- read.csv(here::here ("data", "raw_data", "species", "Brazilian_spp.csv"))
+
+#select and rename columns
+species_clean <- species %>% 
+  dplyr::select (SP, Taxonkey, CommonName, validated_names, mean_no_bs)%>% 
+  dplyr::rename (taxon_key = "Taxonkey", 
+          common_name = "CommonName",
+          SN = "validated_names")
+
+start_year = 1984 #1979, 1984, 1989
+end_year = 2020 #2015, 2020, 2025
+
+# Create output directories
+dir.create(here::here("data", "derived_data", "01_species_occurrences", "01_species_occurrences_presences", paste0(start_year, "_", end_year)), recursive = TRUE, showWarnings = FALSE)
+dir.create(here::here("data", "derived_data", "01_species_occurrences", "02_species_occurrences_no_outliers_automatic", paste0(start_year, "_", end_year)), recursive = TRUE, showWarnings = FALSE)
+dir.create(here::here("product", "figures_occurences", "01. interpolated_focal_only_presences", paste0(start_year, "_", end_year)), recursive = TRUE, showWarnings = FALSE)
+dir.create(here::here("product", "figures_occurences", "02. interpolated_focal_only_presences_no_outliers", paste0(start_year, "_", end_year)), recursive = TRUE, showWarnings = FALSE)
+```
+
+# Loop for cleaning species occurrence data and saving only occurrences
+```{r}
+number_occ_all <- vector("list", nrow(species_clean))
+
+for (i in 1:nrow(species_clean)){
+  # Load SP data
+  dat <- load(here::here("data", "derived_data", "01_species_occurrences", "00_fish_and_benthos", "clean", "interpolated_focal",  paste0(start_year,"_",end_year), paste0("SP", i, ".RData")))
+  sp <- get(paste0("SP",i), env = new.env())
+     
+  # Clean occurrenceStatus
+  sp <- sp %>% 
+    mutate(occurrenceStatus = ifelse(occurrenceStatus %in% c("absent", "Absent", "A"), 0, occurrenceStatus)) %>%
+    mutate(occurrenceStatus = ifelse(occurrenceStatus %in% c("Present", "present", "presence", "Presente", "Presence", "PRESENT", "PRESENCE", "P", "Q"), 1, occurrenceStatus)) %>%
+    mutate(occurrenceStatus = ifelse(occurrenceStatus == "NA", NA, occurrenceStatus))
+
+  sp$occurrenceStatus <- as.numeric(sp$occurrenceStatus)
+  
+  sp <- sp %>% mutate(occurrenceStatus = tidyr::replace_na(occurrenceStatus, 1)) 
+  sp <- transform(sp, occurrenceStatus = as.factor(occurrenceStatus))
+
+  # Add negative depth
+  sp <- sp %>% mutate(negative_depth = -(depth)) 
+
+  # Filter for presences
+  sp <- sp %>% filter(occurrenceStatus == 1)
+  
+  # Save shapefile
+  st_write(sp, dsn = here::here("product", "figures_occurences", "01. interpolated_focal_only_presences",  paste0(start_year,"_",end_year), paste0("SP", i, "only_presences.shp")), delete_layer = TRUE)
+
+  # Load raster
+  raster_layer <- rast(here::here("data", "derived_data", "outputs_for_modelling", 
+                                  "variables", "NEMO-ERSEM", "TEMP_interpolated", 
+                                  "Hindcast", "0.5m", "annual_mean_temperature_raster.tif"))
+
+  # Save plot
+  png(here::here("product", "figures_occurences", "01. interpolated_focal_only_presences", paste0(start_year,"_",end_year), paste0("SP", i, "_only_presences_plot.png")), width = 3500, height = 2700, res = 300)
+  plot(raster_layer, main = paste("Presences only - SP", i, " - ",  nrow(sp)))
+  points(st_coordinates(sp)[,1], st_coordinates(sp)[,2], col = "black", pch = 16, cex = 0.2)
+  dev.off()
+
+  # Save CSV with number of presences
+  final_occ <- nrow(sp)
+  number_occ <- data.frame(SP = paste0("SP", i), only_presences_occ = final_occ)
+  write.csv(number_occ, file = here::here("data", "derived_data", "01_species_occurrences", "01_species_occurrences_presences",  paste0(start_year,"_",end_year), paste0("SP", i, "_only_presences_occ.csv")), row.names = FALSE)
+  number_occ_all[[i]] <- number_occ
+
+  # Save RData
+  assign(paste0("SP", i), sp)
+  save(list = paste0("SP", i), file = here::here("data", "derived_data", "01_species_occurrences", "01_species_occurrences_presences", paste0(start_year,"_",end_year), paste0("SP", i, ".RData")))
+}
+
+number_occ_all <- dplyr::bind_rows(number_occ_all)
+write.csv(number_occ_all, file = here::here("data", "derived_data", "01_species_occurrences", "01_species_occurrences_presences", paste0(start_year,"_",end_year), "all_species_only_presences_occ.csv"), row.names = FALSE)
+```
+
+# Loop to correct species names and add bathy 
+```{r}
+# Load bathymetry raster
+bathy_raster <- rast(here::here("data", "derived_data", "outputs_for_modelling", 
+                                "variables", "BATHY", "bathy_Atl_res_0.05.tif"))
+
+# List to store corrected datasets before manual or outlier processing
+SP_preoutlier <- list()
+
+for (i in 1:nrow(species_clean)) {
+  # Load species presence data
+  load(here::here("data", "derived_data", "01_species_occurrences", 
+                  "01_species_occurrences_presences", 
+                  paste0(start_year,"_",end_year), paste0("SP", i, ".RData")))
+  
+  SP <- get(paste0("SP", i), env = new.env())
+
+  # Correct scientific name from species_clean
+  SP$scientificName <- species_clean$SN[i]
+  
+  # Extract bathymetry values from raster
+  coords <- st_coordinates(SP)
+  bathy_vals <- terra::extract(bathy_raster, coords)
+
+  # Add bathymetry to SP
+  SP$bathymetry_corrected <- bathy_vals[[1]]
+  
+  # Remove points on land (bathymetry >= 0)
+  SP <- subset(SP, bathymetry_corrected < 0)
+  
+  # Store for next step
+  SP_preoutlier[[paste0("SP", i)]] <- SP
+}
+```
+
+# Loop to manually fix suspicious records detected by visual inspection in QGIS
+```{r}
+# These issues were identified by inspecting the occurrence shapefiles in QGIS.
+# Observations flagged include suspicious presence outside expected range, due to known issues registred in GBIF or OBIS:
+# - Swapped coordinates
+# - Country mismatch
+# - Invalid coordinates (e.g., 0,0)
+# Corrections are made before automatized outlier removal.
+SP_manual_cleaned <- list()
+
+for (i in 1:nrow(species_clean)) {
+  SP <- SP_preoutlier[[paste0("SP", i)]]
+  
+  # Apply manual corrections by species
+  if (i == 4 || i == 12) {
+    # Swapped coordinates: invert lat/lon
+    idx_swap <- which(round(SP$decimalLongitude, 2) %in% c(-37, -36.55) & round(SP$decimalLatitude, 1) == -54)
+    if (length(idx_swap) > 0) {
+      lon_temp <- SP$decimalLongitude[idx_swap]
+      SP$decimalLongitude[idx_swap] <- SP$decimalLatitude[idx_swap]
+      SP$decimalLatitude[idx_swap] <- lon_temp
+    }
+  }
+  
+  # Country mismatch or invalid coordinate: remove points
+  if (i == 4) {
+    SP <- SP[!(SP$decimalLatitude < -40 | SP$decimalLatitude > 25), ]
+  }
+  if (i == 5) {
+    SP <- SP[!(round(SP$decimalLongitude, 1) %in% c(0, -0) | SP$decimalLatitude > 46), ]
+  }
+  if (i == 7) {
+    SP <- SP[!(round(SP$decimalLongitude, 2) == -14.92 & round(SP$decimalLatitude, 2) == -23.35), ]
+    SP <- SP[!(SP$decimalLatitude > 30), ]
+  }
+  if (i == 10) {
+    SP <- SP[!(round(SP$decimalLongitude, 2) %in% c(7.88, -30.28) & 
+               round(SP$decimalLatitude, 2) %in% c(81.79, 8.50 )), ]
+  }
+  if (i == 11) {
+    SP <- SP[!(round(SP$decimalLongitude, 2) == -30.28 & round(SP$decimalLatitude, 2) == 8.50), ]
+    SP <- SP[!(SP$decimalLongitude > 30), ]
+    
+    SP <- SP[!(SP$decimalLatitude > 46), ]
+  }
+  if (i == 12) {
+    SP <- SP[!(SP$decimalLatitude < -46), ]
+  }
+  if (i == 13) {
+    SP <- SP[
+      !(SP$decimalLatitude > -15),
+      ]
+}
+
+  
+  # Store cleaned data for outlier step
+  SP_manual_cleaned[[paste0("SP", i)]] <- SP
+}
+```
+
+# Loop to remove outliers from the species occurrence data based on distance.
+```{r}
+for (i in 1:nrow(species_clean)) {
+  SP <- SP_manual_cleaned[[paste0("SP", i)]]
+  
+  # Add SP_id column to identify the species
+  SP <- SP %>% mutate(SP_id = species_clean$SP[i]) 
+  
+  # Convert to data.frame for use with CoordinateCleaner
+  SP_df <- as.data.frame(SP)
+  
+  # Find spatial outliers
+  out.dist <- cc_outl(x = SP_df,
+                      lon = "decimalLongitude", lat = "decimalLatitude",
+                      species = "scientificName",
+                      method = "distance", tdi = 1000,
+                      thinning = TRUE, thinning_res = 0.5,
+                      value = "flagged")
+  
+  # Filter to keep only non-outliers
+  SP <- SP[out.dist, ]
+  
+  # Remove the old geometry column if it exists
+  if ("geometry" %in% names(SP)) {
+    SP <- st_drop_geometry(SP)
+  }
+  
+  # Recreate the geometry from longitude and latitude columns
+  SP <- st_as_sf(SP, coords = c("decimalLongitude", "decimalLatitude"), crs = 4326)
+  
+  # Update species summary table
+  species$outliers[i] <- sum(!out.dist)
+  species$n_occ[i] <- nrow(SP)
+
+  # Plot and save the occurrences without outliers
+  raster_layer <- rast(here::here("data", "derived_data", "outputs_for_modelling", 
+                                  "variables", "BATHY", "bathy_Atl_res_0.05.tif"))
+
+  png(here::here("product", "figures_occurences", "02. interpolated_focal_only_presences_no_outliers", 
+                 paste0(start_year,"_",end_year), paste0("SP", i, "_no_outliers_plot.png")), 
+      width = 3500, height = 2700, res = 300)
+  
+  plot(raster_layer, main = paste("Presences without outliers - SP", i, " - ", nrow(SP)))
+  plot(SP, add = TRUE, col = "black", pch = 16, cex = 0.2)
+  dev.off()
+  
+  # Save the cleaned shapefile with no outliers
+  st_write(SP, dsn = here::here("product", "figures_occurences", "02. interpolated_focal_only_presences_no_outliers", 
+                                paste0(start_year,"_",end_year), paste0("SP", i, "_no_outliers.shp")),
+           delete_layer = TRUE)
+
+  # Save species summary table
+  write.csv(species, file = here::here("data", "derived_data", 
+                                       "01_species_occurrences", 
+                                       "02_species_occurrences_no_outliers_automatic", 
+                                       paste0(start_year,"_",end_year), 
+                                       "species_list_SBS_no_outliers.csv"))
+  
+  assign(paste0("SP", i), SP)
+  
+  # Save cleaned SP object
+  save(list = paste0("SP", i),
+       file = here::here("data", "derived_data", "01_species_occurrences", 
+                         "02_species_occurrences_no_outliers_automatic", 
+                         paste0(start_year,"_",end_year), paste0("SP", i, ".RData")))
+}
+```
+

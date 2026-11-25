@@ -1,0 +1,339 @@
+---
+title: "00_generate_buffer_and_pseudoabsence"
+author: "Julia Petroski based on the GAM-NICHE course"
+date: "2025-04-11"
+output: html_document
+editor_options: 
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Load libraries
+```{r}
+library(here)         # Enable easy file referencing
+library(dplyr)        # Data cleaning
+library(ggplot2)      # Plotting
+library(sp)           # Mapping
+library(sf)           # For handling spatial data
+library(terra)        # For working with raster data
+```
+
+# Creating FAO areas
+```{r}
+#Load FAO shapefile
+FAO_Atl <- read_sf(here::here("data", "raw_data", "FAO_Areas", "FAO_Atl.shp"))
+FAO_Atl_raster <- raster::raster(here::here("data", "derived_data", "FAO_Atlantic_raster_0.05.tif"))
+raster_template <- raster::raster(raster::extent(FAO_Atl_raster), res = 0.05, crs = st_crs(FAO_Atl_raster)$proj4string)
+
+# 1. FAO AREA 41 ONLY -> SOUTH WEST ATLANTIC
+FAO_41 <- FAO_Atl %>% 
+  filter(F_AREA == "41")
+plot(FAO_41)
+
+FAO_South_West <- sf::as_Spatial(FAO_41)
+FAO_South_West <- aggregate(FAO_South_West)
+FAO_South_West_raster <- raster::rasterize(FAO_South_West, raster_template, field = 1)
+FAO_South_West_mask <- raster::mask(FAO_South_West_raster, FAO_Atl_raster)
+plot(FAO_South_West_raster)
+raster::writeRaster(FAO_South_West_mask, here::here("data", "derived_data",  "FAO_South_West_0.05.tif"), format = "GTiff", overwrite = TRUE)
+
+# 2. FAO AREA 41 + 31 -> SOUTH WEST ATLANTIC + WESTERN CENTRAL ATLANTIC
+FAO_41_31 <- FAO_Atl %>% 
+  filter(F_AREA %in% c("41", "31"))
+plot(FAO_41_31)
+
+FAO_South_Central_West <- sf::as_Spatial(FAO_41_31)
+FAO_South_Central_West <- aggregate(FAO_South_Central_West)
+FAO_South_Central_West_raster <- raster::rasterize(FAO_South_Central_West, raster_template, field = 1)
+FAO_South_Central_West_mask <- raster::mask(FAO_South_Central_West_raster, FAO_Atl_raster)
+plot(FAO_South_Central_West_raster)
+raster::writeRaster(FAO_South_Central_West_mask, here::here("data", "derived_data",  "FAO_South_Central_West_0.05.tif"), format = "GTiff", overwrite = TRUE)
+
+# 3. F_AREA 41 + 31 + 21 -> SOUTH WEST ATLANTIC + WESTERN CENTRAL ATLANTIC + NORTHWEST ATLANTIC
+FAO_41_31_21 <- FAO_Atl %>% 
+  filter(F_AREA %in% c("41", "31", "21"))
+plot(FAO_41_31_21)
+
+FAO_West <- sf::as_Spatial(FAO_41_31_21)
+FAO_West <- aggregate(FAO_West)
+FAO_West_raster <- raster::rasterize(FAO_West, raster_template, field = 1)
+FAO_West_mask <- raster::mask(FAO_West_raster, FAO_Atl_raster)
+plot(FAO_West_raster)
+raster::writeRaster(FAO_West_mask, here::here("data", "derived_data",  "FAO_West_0.05.tif"), format = "GTiff", overwrite = TRUE)
+```
+
+# Load species data
+```{r}
+species <- read.csv(here::here ("data", "raw_data", "species", "Brazilian_spp.csv"))
+
+#select and rename columns
+species_clean <- species %>% 
+  dplyr::select (SP, Taxonkey, CommonName, validated_names, mean_no_bs)%>% 
+  dplyr::rename (taxon_key = "Taxonkey", 
+          common_name = "CommonName",
+          SN = "validated_names")
+
+start_year = 1984 #1979, 1984, 1989
+end_year = 2020 #2015, 2020, 2025
+
+dir.create(here::here("data", "derived_data", "02_create_pseudoabsences", paste0(start_year, "_", end_year)), recursive = TRUE, showWarnings = FALSE)
+dir.create(here::here("product", "figures_occurences", "03. buffer_pseudoabsences", paste0(start_year, "_", end_year)), recursive = TRUE, showWarnings = FALSE)
+```
+
+# Load study area for each species
+```{r}
+# For some species we use the FAO raster filtered to the native range, otherwise we use the all atlantic 
+#1,2,3,8,9,10,11: all atlantic
+#4, 6, 7: Southwest and Western Central 
+#5: All West -> western central, southwest and northwest
+#12, 13, 14: Southwest
+
+# Load study area for each species
+SP_FAO <- c(4, 5, 6, 7, 12, 13, 14) #run this to create mask
+SP_FAO <- 0 #this to not create mask
+
+# Define mapping: species ID -> FAO raster file name
+fao_files <- list(
+  "4" = "FAO_South_Central_West_0.05.tif",
+  "5" = "FAO_West_0.05.tif",
+  "6" = "FAO_South_Central_West_0.05.tif",
+  "7" = "FAO_South_Central_West_0.05.tif",
+  "12" = "FAO_South_West_0.05.tif",
+  "13" = "FAO_South_West_0.05.tif",
+  "14" = "FAO_South_West_0.05.tif")
+
+#Create a list to store the study area (in UTM) for each species
+study_area_list <- list()
+study_area_full <- NULL  # To store bathymetry-based study area for plotting
+
+# Load bathymetry raster once
+bathy_raster <- rast(here::here("data", "derived_data", "outputs_for_modelling", 
+                                "variables", "BATHY", "bathy_Atl_res_0.05.tif"))
+
+# Create mask: keep only cells where bathymetry <= 0
+bathy_mask <- bathy_raster <= 0
+
+# Load temperature raster to mask the bathy to create absences only where we have temp (and other env) data
+temp_raster <- rast(here::here("data", "derived_data", "outputs_for_modelling", 
+                                  "variables", "NEMO-ERSEM", "TEMP_interpolated", 
+                                  "Hindcast", "0.5m", "annual_mean_temperature_raster.tif"))
+
+# Load DNC raster to also mask the bathy to not create absences where the DNC is < 0 (Antartica for example)
+dnc_raster <- rast(here::here("data", "derived_data", "outputs_for_modelling", 
+                                  "variables", "DNC", "DNC_res_0.05.tif"))
+dnc_mask <- dnc_raster >=0
+
+# Load salinity raster and create mask for marine species
+sal_raster <- rast(here::here("data", "derived_data", "outputs_for_modelling",
+                              "variables", "NEMO-ERSEM", "SAL_interpolated",
+                              "Hindcast", "0.5m", "annual_mean_salinity_raster.tif"))
+sal28_mask <- sal_raster >= 20
+
+SP_SAL28 <- c(1, 2, 3, 8, 9)
+
+for(i in 1:nrow(species_clean)){
+  sp_id <- as.numeric(species_clean$SP[i])
+  
+  if(sp_id %in% SP_FAO) {
+    study_area_raster <- rast(here::here("data", "derived_data", fao_files[[as.character(sp_id)]]))
+  } else {
+    study_area_raster <- rast(here::here("data", "derived_data", "outputs_for_modelling", 
+                                          "variables", "BATHY", "bathy_Atl_res_0.05.tif"))
+    
+    # Save the bathymetry-based study area only once (first time it is loaded)
+    if (is.null(study_area_full)) {
+      study_area_raster_full <- study_area_raster  # Save for later conversion
+    }
+  }
+  
+  # Apply bathymetry mask: keep only areas where bathymetry <= 0; and DNC >=0
+  study_area_raster_mask <- study_area_raster * bathy_mask
+  study_area_raster_mask <- study_area_raster_mask * dnc_mask
+  
+  # Apply salinity mask only for SP 1,2,3,8,9
+  if (sp_id %in% SP_SAL28) {
+    study_area_raster_mask <- study_area_raster_mask * sal28_mask
+  }
+  
+  study_area_raster_mask_correct <- mask(study_area_raster_mask, temp_raster)
+  
+  # Process raster: set all non-NA cells to 1
+  study_area_na <- study_area_raster_mask_correct
+  study_area_na[study_area_na == 0] <- NA
+  
+  study_area_raster_mask_correct[!is.na(study_area_na)] <- 1
+  
+  # Convert raster to polygon and then to sf
+  study_area <- as.polygons(study_area_raster_mask_correct, dissolve = TRUE)
+  study_area.sf <- st_as_sf(study_area)
+  study_area.sf <- study_area.sf[study_area.sf[[1]] == 1,]
+  study_area.sf <- st_make_valid(study_area.sf)
+  
+  # Transform to UTM (in meters)
+  EPSG <- 4087  # general for Atlantic
+  study_area_utm <- st_transform(study_area.sf, EPSG)
+  
+  # Store the study area UTM for the species in a list
+  study_area_list[[as.character(sp_id)]] <- study_area_utm
+}
+
+# Convert bathymetry-based raster to polygon (once), for base plotting
+if (!is.null(study_area_raster_full)) {
+  study_area_raster_full[!is.na(study_area_raster_full)] <- 1
+  study_area_full <- st_as_sf(as.polygons(study_area_raster_full, dissolve = TRUE))
+  study_area_full <- st_make_valid(study_area_full)
+}
+
+#ggplot() +
+  #geom_sf(data = study_area.sf, fill = "white", color = "black") +
+  #coord_sf() +
+  #theme_minimal()
+
+#st_write(study_area.sf,
+         #here::here("product", "figures_occurences", "03. buffer_pseudoabsences", paste0(start_year, "_", end_year), "study_area_based_on_bathy.shp"),
+         #delete_layer = TRUE)
+
+# This is the function to find your UTM from the GAM NICHE-COURSE. In order to generate a buffer around each occurrence data point, we need to work with euclidean distances, so first, we need to transform the decimal latitude and longitude values to UTM. #JULIA: Instead of calculating an EPSG based on the mean location of the points, I defined a general ESPG for Atlantic, as the EPSG calculated for some species (SP2) was distorcing much the creation of the points.
+# lonlat2UTM <- function(lonlat) {
+#   utm <- (floor((lonlat[1] + 180) / 6) %% 60) + 1
+#   if (lonlat[2] > 0) 32600 + utm else 32700 + utm
+# }
+```
+
+```{r}
+#EPSG <- lonlat2UTM(c(mean(st_coordinates(SP_unique)[,1]), mean(st_coordinates(SP_unique)[,2])))
+
+#JULIA: Instead of calculating an EPSG based on the mean location of the points as above, I defined a general ESPG for Atlantic, as the EPSG calculated for some species (SP2) was distorcing much the creation of the points.
+EPSG <- 4087  
+
+# Create a list to store pseudo-absence data for each species
+pseudo_list <- list()
+number_occ_PA_all <- vector("list", nrow(species_clean))
+
+for(i in 1:nrow(species_clean)) {
+  sp_id <- as.numeric(species_clean$SP[i])
+  
+  # Load species presence data
+  load(here::here("data", "derived_data", "01_species_occurrences",
+                  "02_species_occurrences_no_outliers_automatic",
+                  paste0(start_year, "_", end_year),
+                  paste0("SP", sp_id, "_with_add.RData")))
+  
+  SP_unique <- get(paste0("SP", sp_id))
+  
+  # Transform presence data to UTM (in m)
+  SP_utm <- st_transform(SP_unique, EPSG)
+  
+  # Retrieve the study area for this species from the list
+  study_area_utm <- study_area_list[[as.character(sp_id)]]
+  
+  # Create buffers of 100 km around the presence points
+  buffer <- st_union(st_buffer(SP_utm, dist = 100000))
+  
+  # Intersect study area with buffer to determine available area for pseudo-absences
+  available_area <- st_difference(study_area_utm, buffer)
+  
+  # Define a base map using full Atlantic bathymetry study area (not filtered by FAO)
+  global <- map_data("world")
+  p0 <- ggplot() + 
+         annotation_map(map = global, fill = "darkgrey") + 
+         geom_sf(data = study_area_full, fill = "white", color = "black")
+  
+  # Create a data frame for pseudo-absences with the same dimensions as the presence data frame
+  pseudo <- matrix(data = NA, nrow = nrow(SP_unique), ncol = ncol(SP_unique))
+  pseudo <- data.frame(pseudo)
+  names(pseudo) <- names(SP_unique)
+  
+  # Set the seed
+  set.seed(1)
+  
+  # Sample random points from the available area (pseudo-absence points)
+  rp.sf <- st_sample(available_area, size = nrow(SP_unique), type = "random")
+  
+  # Transform to lat/lon (EPSG 4326) and extract coordinates
+  rp.sf_ll <- st_transform(rp.sf, 4326)
+  rp <- as.data.frame(st_coordinates(rp.sf_ll))
+  pseudo$LON <- rp$X  
+  pseudo$LAT <- rp$Y  
+  
+  # Complete the rest of the columns for pseudo-absence data
+  pseudo$scientificName <- unique(SP_unique$scientificName)
+  pseudo$occurrenceStatus <- 0
+  pseudo$SP_id <- unique(SP_unique$SP_id)
+  
+  # Assign CRS to pseudo (assuming EPSG:4326, same as SP)
+  pseudo <- st_as_sf(pseudo, coords = c("LON", "LAT"), crs = 4326)
+
+  # Extract bathymetry for pseudoabsences
+  pseudo$bathymetry_corrected <- terra::extract(bathy_raster, vect(pseudo))[, 2]
+  pseudo$negative_depth <- pseudo$bathymetry_corrected
+  
+  # Store pseudo-absence data for this species in a list
+  pseudo_list[[as.character(sp_id)]] <- pseudo
+  
+  # Plot generated pseudo-absence data (in red) with presence data points (in dark blue)
+  png(here::here("product", "figures_occurences", "03. buffer_pseudoabsences", 
+                  paste0(start_year, "_", end_year),
+                  paste0("SP", sp_id, "_pseudoabsences_Atlantic_new.png")), 
+      width = 3500, height = 2700, res = 300)
+  print(p0 + 
+          geom_sf(data = buffer, fill = "lightgrey") +   
+          geom_sf(data = SP_utm, col = "darkblue", shape = 16, size = 0.2) +  
+          geom_sf(data = rp.sf, col = "darkred", shape = 4, size = 0.2) +
+          ggtitle(unique(SP_unique$scientificName)))
+  dev.off()
+  
+  # Plot with Zoom to SBS area
+  # Convert all necessary layers to lat/lon for coord_sf to work properly
+  study_area_zoom <- st_transform(study_area_full, 4326)
+  available_area_zoom <- st_transform(available_area, 4326)
+  buffer_zoom <- st_transform(buffer, 4326)
+  SP_zoom <- st_transform(SP_utm, 4326)
+
+  png(here::here("product", "figures_occurences", "03. buffer_pseudoabsences", 
+                  paste0(start_year, "_", end_year),
+                  paste0("SP", sp_id, "_pseudoabsences_zoom_plot_new.png")), 
+      width = 3500, height = 2700, res = 300)
+  print(ggplot() +
+          annotation_map(map = global, fill = "darkgrey") +
+          geom_sf(data = study_area_zoom, fill = "white", color = "black") +
+          geom_sf(data = available_area_zoom, fill = "white", color = "black") +
+          geom_sf(data = buffer_zoom, fill = "lightgrey") +
+          geom_sf(data = SP_zoom, col = "darkblue", shape = 16, size = 0.2) +
+          geom_sf(data = rp.sf_ll, col = "darkred", shape = 4, size = 0.2) +
+          coord_sf(xlim = c(-70, -35), ylim = c(-50, -5)) +
+          ggtitle(unique(SP_unique$scientificName)))
+  dev.off()
+  
+  # Finally we join the presence and pseudo-absence data frames selecting the columns of interest and save the new data frame.
+  SP_unique$occurrenceStatus <- 1
+  
+  # We remove year and other dates column because pseudoabsences miss this info
+  PAdata <- rbind(SP_unique, pseudo)[, c("scientificName", "SP_id", "geometry", 
+                                         "bathymetry_corrected", "negative_depth", "occurrenceStatus")]
+  
+  # Save the final PAdata for the species
+  save(PAdata, file = here::here("data", "derived_data", "02_create_pseudoabsences", 
+                                 paste0(start_year, "_", end_year),
+                                 paste0("PAdata_SP", sp_id, ".RData")))
+  
+  # Save CSV with number of presences and pseudoabsences
+  number_occ <- data.frame(SP = paste0("SP", sp_id),
+                           presences_occ = nrow(SP_unique),
+                           pseudoabsences_occ = nrow(pseudo),
+                           PAdata_occ = nrow(PAdata))
+  write.csv(number_occ, file = here::here("data", "derived_data", "02_create_pseudoabsences", 
+                                          paste0(start_year, "_", end_year),
+                                          paste0("PAdata_SP", sp_id, "_number_occ.csv")), row.names = FALSE)
+  
+  number_occ_PA_all[[i]] <- number_occ
+}
+
+number_occ_PA_all <- dplyr::bind_rows(number_occ_PA_all)
+write.csv(number_occ_PA_all, file = here::here("data", "derived_data", "02_create_pseudoabsences", 
+                                               paste0(start_year, "_", end_year),
+                                               "all_species_PAdata_number_occ.csv"), row.names = FALSE)
+```

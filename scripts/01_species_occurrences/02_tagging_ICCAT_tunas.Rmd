@@ -1,0 +1,348 @@
+```{r}
+# Libraries for Spatial data 
+library(raster)
+library(terra)
+library(sf) #old library(rgeos)
+library(sp)
+library(ggplot2)
+library(maptools)
+library(plyr)
+library(tidyverse)
+
+# Libraries for reading data
+library(readxl)
+library(data.table)
+library(dplyr)
+library(lubridate)
+
+# Library for reproducible workflow
+library(here)
+```
+
+```{r}
+start_year = 1984 #1979, 1984, 1989
+end_year = 2020 #2015, 2020, 2025
+
+# Create output directories
+dir.create(here::here("data", "raw_data", "Tagging_ICCAT", "cleaned", paste0(start_year, "_", end_year), "skipjack"), recursive = TRUE, showWarnings = FALSE)
+dir.create(here::here("data", "raw_data", "Tagging_ICCAT", "cleaned", paste0(start_year, "_", end_year), "yellowfin"), recursive = TRUE, showWarnings = FALSE)
+dir.create(here::here("data", "raw_data", "Tagging_ICCAT", "cleaned", paste0(start_year, "_", end_year), "bigeye"), recursive = TRUE, showWarnings = FALSE)
+dir.create(here::here("data", "raw_data", "Tagging_ICCAT", "cleaned", paste0(start_year, "_", end_year), "swordfish"), recursive = TRUE, showWarnings = FALSE)
+dir.create(here::here("data", "raw_data", "Tagging_ICCAT", "cleaned", paste0(start_year, "_", end_year), "blue_shark"), recursive = TRUE, showWarnings = FALSE)
+```
+
+#SKIPJACK----------
+```{r include = FALSE}
+# Load original data
+skipjack_original <- read_xlsx(here::here("data", "raw_data", "Tagging_ICCAT", "original", "_tagSKJ", "_tagSKJ_20260131.xlsx"), skip = 4)
+
+# Releases
+skipjack_filtered <- skipjack_original %>%
+  filter(ReYear > start_year, ReYear < end_year) %>%    
+  select(where(~ !all(is.na(.))))  %>%
+  filter(!is.na(ReLonX), !is.na(ReLatY)) 
+
+skipjack_sf <- skipjack_filtered %>%
+  st_as_sf(coords = c("ReLonX", "ReLatY"), crs = 4326)
+
+st_write(skipjack_sf, here::here("data", "raw_data", "Tagging_ICCAT", "cleaned", paste0(start_year,"_",end_year), "skipjack", "skipjack_tagging_points_releases.shp"), delete_dsn = T)
+
+# Recoveries
+skipjack_filtered_recoveries <- skipjack_original %>% 
+  filter(RcYear > start_year, RcYear < end_year) %>% 
+  filter(!is.na(RcLonX), !is.na(RcLatY)) %>%
+  mutate(temp_lon = RcLonX, temp_lat = RcLatY) %>%
+  st_as_sf(coords = c("temp_lon", "temp_lat"), crs = 4326)
+
+st_write(skipjack_filtered_recoveries, here::here("data", "raw_data", "Tagging_ICCAT", "cleaned", paste0(start_year,"_",end_year), "skipjack", "skipjack_tagging_points_recoveries.shp"), delete_dsn = T)
+
+# Create filtered and renamed dataframes
+# Releases
+df_releases <- skipjack_filtered %>%
+  filter(!is.na(ReLonX), !is.na(ReLatY)) %>%
+  mutate(
+    scientificName = "Katsuwonus pelamis",
+    decimalLongitude = ReLonX,
+    decimalLatitude = ReLatY,
+    date_year = as.numeric(ReYear),
+    eventDate = as.Date(ReDate),
+    occurrenceStatus = 1,
+    source = "ICCAT") %>%
+  st_as_sf(coords = c("ReLonX", "ReLatY"), crs = 4326) %>%
+  mutate(
+    decimalLongitude = sf::st_coordinates(.)[, 1],
+    decimalLatitude = sf::st_coordinates(.)[, 2]) %>%
+  select(scientificName, decimalLongitude, decimalLatitude, date_year, eventDate, occurrenceStatus, source, geometry)
+
+# Recoveries
+df_recoveries <- skipjack_filtered_recoveries %>%
+  mutate(
+    scientificName = "Katsuwonus pelamis",
+    decimalLongitude = RcLonX,
+    decimalLatitude = RcLatY,
+    date_year = as.numeric(RcYear),
+    eventDate = as.Date(RcDate),
+    occurrenceStatus = 1,
+    source = "ICCAT") %>%
+  mutate(
+    decimalLongitude = sf::st_coordinates(.)[, 1],
+    decimalLatitude = sf::st_coordinates(.)[, 2]) %>%
+  select(scientificName, decimalLongitude, decimalLatitude, date_year, eventDate, occurrenceStatus, source, geometry)
+
+# Combine both
+skipjack_tagging <- bind_rows(df_releases, df_recoveries)
+
+saveRDS(skipjack_tagging, here::here("data", "raw_data", "Tagging_ICCAT", "cleaned", paste0(start_year,"_",end_year), "skipjack", "skipjack_tagging.Rds"))
+```
+
+#YELLOWFIN----------
+```{r}
+yellowfin_original <- read_xlsx(here::here("data", "raw_data", "Tagging_ICCAT", "original", "_tagYFT", "_tagYFT_20260131.xlsx"), skip = 4)
+
+# Releases
+yellowfin_filtered <- yellowfin_original %>%
+  filter(ReYear > start_year, ReYear < end_year) %>% 
+  filter(!is.na(ReLonX), !is.na(ReLatY)) %>%
+  select(where(~ !all(is.na(.))))  
+
+yellowfin_sf <- yellowfin_filtered %>%
+  st_as_sf(coords = c("ReLonX", "ReLatY"), crs = 4326)
+
+st_write(yellowfin_sf, here::here("data", "raw_data", "Tagging_ICCAT", "cleaned", paste0(start_year,"_",end_year), "yellowfin", "yellowfin_tagging_points_releases.shp"), delete_dsn = T)
+
+# Recoveries
+yellowfin_filtered_recoveries <- yellowfin_original %>% 
+  filter(RcYear > start_year, RcYear < end_year) %>% 
+  filter(!is.na(RcLonX), !is.na(RcLatY)) %>%
+  mutate(temp_lon = RcLonX, temp_lat = RcLatY) %>%
+  st_as_sf(coords = c("temp_lon", "temp_lat"), crs = 4326)
+
+st_write(yellowfin_filtered_recoveries, here::here("data", "raw_data", "Tagging_ICCAT", "cleaned", paste0(start_year,"_",end_year), "yellowfin", "yellowfin_tagging_points_recoveries.shp"), delete_dsn = T)
+
+# Create filtered and renamed dataframes
+# Releases
+df_releases <- yellowfin_filtered %>%
+  filter(!is.na(ReLonX), !is.na(ReLatY)) %>%
+  mutate(
+    scientificName = "Thunnus albacares",
+    decimalLongitude = ReLonX,
+    decimalLatitude = ReLatY,
+    date_year = as.numeric(ReYear),
+    occurrenceStatus = 1,
+    source = "ICCAT") %>%
+  st_as_sf(coords = c("ReLonX", "ReLatY"), crs = 4326) %>%
+  mutate(
+    decimalLongitude = sf::st_coordinates(.)[, 1],
+    decimalLatitude = sf::st_coordinates(.)[, 2]) %>%
+  select(scientificName, decimalLongitude, decimalLatitude, date_year, occurrenceStatus, source, geometry)
+
+# Recoveries
+df_recoveries <- yellowfin_filtered_recoveries %>%
+  mutate(
+    scientificName = "Thunnus albacares",
+    decimalLongitude = RcLonX,
+    decimalLatitude = RcLatY,
+    date_year = as.numeric(RcYear),
+    eventDate = as.Date(RcDate),
+    occurrenceStatus = 1,
+    source = "ICCAT") %>%
+  mutate(
+    decimalLongitude = sf::st_coordinates(.)[, 1],
+    decimalLatitude = sf::st_coordinates(.)[, 2]) %>%
+  select(scientificName, decimalLongitude, decimalLatitude, date_year, eventDate, occurrenceStatus, source, geometry)
+
+# Combine both
+yellowfin_tagging <- bind_rows(df_releases, df_recoveries)
+
+saveRDS(yellowfin_tagging, here::here("data", "raw_data", "Tagging_ICCAT", "cleaned", paste0(start_year,"_",end_year), "yellowfin", "yellowfin_tagging.Rds"))
+```
+
+#BIGEYE----------
+```{r}
+bigeye_original <- read_xlsx(here::here("data", "raw_data", "Tagging_ICCAT", "original", "_tagBET", "_tagBET_20260131.xlsx"), skip = 4)
+
+# Releases
+bigeye_filtered <- bigeye_original %>%
+  filter(ReYear > start_year, ReYear < end_year) %>% 
+  filter(!is.na(ReLonX), !is.na(ReLatY)) %>%
+  select(where(~ !all(is.na(.))))  
+
+bigeye_sf <- bigeye_filtered %>%
+  st_as_sf(coords = c("ReLonX", "ReLatY"), crs = 4326)
+
+st_write(bigeye_sf, here::here("data", "raw_data", "Tagging_ICCAT", "cleaned", paste0(start_year,"_",end_year), "bigeye", "bigeye_tagging_points_releases.shp"), delete_dsn = T)
+
+# Recoveries
+bigeye_filtered_recoveries <- bigeye_original %>% 
+  filter(RcYear > start_year, RcYear < end_year) %>% 
+  filter(!is.na(RcLonX), !is.na(RcLatY)) %>%
+  mutate(temp_lon = RcLonX, temp_lat = RcLatY) %>%
+  st_as_sf(coords = c("temp_lon", "temp_lat"), crs = 4326)
+
+st_write(bigeye_filtered_recoveries, here::here("data", "raw_data", "Tagging_ICCAT", "cleaned", paste0(start_year,"_",end_year), "bigeye", "bigeye_tagging_points_recoveries.shp"), delete_dsn = T)
+
+# Create filtered and renamed dataframes
+# Releases
+df_releases <- bigeye_filtered %>%
+  filter(!is.na(ReLonX), !is.na(ReLatY)) %>%
+  mutate(
+    scientificName = "Thunnus obesus",
+    decimalLongitude = ReLonX,
+    decimalLatitude = ReLatY,
+    eventDate = as.Date(ReDate),
+    date_year = as.numeric(ReYear),
+    occurrenceStatus = 1,
+    source = "ICCAT") %>%
+  st_as_sf(coords = c("ReLonX", "ReLatY"), crs = 4326) %>%
+  mutate(
+    decimalLongitude = sf::st_coordinates(.)[, 1],
+    decimalLatitude = sf::st_coordinates(.)[, 2]) %>%
+  select(scientificName, decimalLongitude, decimalLatitude, eventDate, date_year, occurrenceStatus, source, geometry)
+
+# Recoveries
+df_recoveries <- bigeye_filtered_recoveries %>%
+  mutate(
+    scientificName = "Thunnus obesus",
+    decimalLongitude = RcLonX,
+    decimalLatitude = RcLatY,
+    date_year = as.numeric(RcYear),
+    eventDate = as.Date(RcDate),
+    occurrenceStatus = 1,
+    source = "ICCAT") %>%
+  mutate(
+    decimalLongitude = sf::st_coordinates(.)[, 1],
+    decimalLatitude = sf::st_coordinates(.)[, 2]) %>%
+  select(scientificName, decimalLongitude, decimalLatitude, date_year, eventDate, occurrenceStatus, source, geometry)
+
+# Combine both
+bigeye_tagging <- bind_rows(df_releases, df_recoveries)
+
+saveRDS(bigeye_tagging, here::here("data", "raw_data", "Tagging_ICCAT", "cleaned", paste0(start_year,"_",end_year), "bigeye", "bigeye_tagging.Rds"))
+```
+
+#SWORDFISH-------
+```{r}
+swordfish_original <- read_xlsx(here::here("data", "raw_data", "Tagging_ICCAT", "original", "_tagSWO", "_tagSWO_20260131.xlsx"), skip = 4)
+
+# Releases
+swordfish_filtered <- swordfish_original %>%
+  filter(ReYear > start_year, ReYear < end_year) %>% 
+  filter(!is.na(ReLonX), !is.na(ReLatY)) %>%
+  select(where(~ !all(is.na(.))))  
+
+swordfish_sf <- swordfish_filtered %>%
+  st_as_sf(coords = c("ReLonX", "ReLatY"), crs = 4326)
+
+st_write(swordfish_sf, here::here("data", "raw_data", "Tagging_ICCAT", "cleaned", paste0(start_year,"_",end_year), "swordfish", "swordfish_tagging_points_releases.shp"), delete_dsn = T)
+
+# Recoveries
+swordfish_filtered_recoveries <- swordfish_original %>% 
+  filter(RcYear > start_year, RcYear < end_year) %>% 
+  filter(!is.na(RcLonX), !is.na(RcLatY)) %>%
+  mutate(temp_lon = RcLonX, temp_lat = RcLatY) %>%
+  st_as_sf(coords = c("temp_lon", "temp_lat"), crs = 4326)
+
+st_write(swordfish_filtered_recoveries, here::here("data", "raw_data", "Tagging_ICCAT", "cleaned", paste0(start_year,"_",end_year), "swordfish", "swordfish_tagging_points_recoveries.shp"), delete_dsn = T)
+
+# Create filtered and renamed dataframes
+# Releases
+df_releases <- swordfish_filtered %>%
+  filter(!is.na(ReLonX), !is.na(ReLatY)) %>%
+  mutate(
+    scientificName = "Xiphias gladius",
+    decimalLongitude = ReLonX,
+    decimalLatitude = ReLatY,
+    eventDate = as.Date(ReDate),
+    date_year = as.numeric(ReYear),
+    occurrenceStatus = 1,
+    source = "ICCAT") %>%
+  st_as_sf(coords = c("ReLonX", "ReLatY"), crs = 4326) %>%
+  mutate(
+    decimalLongitude = sf::st_coordinates(.)[, 1],
+    decimalLatitude = sf::st_coordinates(.)[, 2]) %>%
+  select(scientificName, decimalLongitude, decimalLatitude, eventDate, date_year, occurrenceStatus, source, geometry)
+
+# Recoveries
+df_recoveries <- swordfish_filtered_recoveries %>%
+  mutate(
+    scientificName = "Xiphias gladius",
+    decimalLongitude = RcLonX,
+    decimalLatitude = RcLatY,
+    date_year = as.numeric(RcYear),
+    eventDate = as.Date(RcDate),
+    occurrenceStatus = 1,
+    source = "ICCAT") %>%
+  mutate(
+    decimalLongitude = sf::st_coordinates(.)[, 1],
+    decimalLatitude = sf::st_coordinates(.)[, 2]) %>%
+  select(scientificName, decimalLongitude, decimalLatitude, date_year, eventDate, occurrenceStatus, source, geometry)
+
+# Combine both
+swordfish_tagging <- bind_rows(df_releases, df_recoveries)
+
+saveRDS(swordfish_tagging, here::here("data", "raw_data", "Tagging_ICCAT", "cleaned", paste0(start_year,"_",end_year), "swordfish", "swordfish_tagging.Rds"))
+```
+
+#BLUE SHARK-------
+```{r}
+blue_shark_original <- read_xlsx(here::here("data", "raw_data", "Tagging_ICCAT", "original", "_tagBSH", "_tagBSH_20260131.xlsx"), skip = 4)
+
+# Releases
+blue_shark_filtered <- blue_shark_original %>%
+  filter(ReYear > start_year, ReYear < end_year) %>% 
+  filter(!is.na(ReLonX), !is.na(ReLatY)) %>%
+  select(where(~ !all(is.na(.))))  
+
+blue_shark_sf <- blue_shark_filtered %>%
+  st_as_sf(coords = c("ReLonX", "ReLatY"), crs = 4326)
+
+st_write(blue_shark_sf, here::here("data", "raw_data", "Tagging_ICCAT", "cleaned", paste0(start_year,"_",end_year), "blue_shark", "blue_shark_tagging_points_releases.shp"), delete_dsn = T)
+
+# Recoveries
+blue_shark_filtered_recoveries <- blue_shark_original %>% 
+  filter(RcYear > start_year, RcYear < end_year) %>% 
+  filter(!is.na(RcLonX), !is.na(RcLatY)) %>%
+  mutate(temp_lon = RcLonX, temp_lat = RcLatY) %>%
+  st_as_sf(coords = c("temp_lon", "temp_lat"), crs = 4326)
+
+st_write(blue_shark_filtered_recoveries, here::here("data", "raw_data", "Tagging_ICCAT", "cleaned", paste0(start_year,"_",end_year), "blue_shark", "blue_shark_tagging_points_recoveries.shp"), delete_dsn = T)
+
+# Create filtered and renamed dataframes
+# Releases
+df_releases <- blue_shark_filtered %>%
+  filter(!is.na(ReLonX), !is.na(ReLatY)) %>%
+  mutate(
+    scientificName = "Prionace glauca",
+    decimalLongitude = ReLonX,
+    decimalLatitude = ReLatY,
+    eventDate = as.Date(ReDate),
+    date_year = as.numeric(ReYear),
+    occurrenceStatus = 1,
+    source = "ICCAT") %>%
+  st_as_sf(coords = c("ReLonX", "ReLatY"), crs = 4326) %>%
+  mutate(
+    decimalLongitude = sf::st_coordinates(.)[, 1],
+    decimalLatitude = sf::st_coordinates(.)[, 2]) %>%
+  select(scientificName, decimalLongitude, decimalLatitude, eventDate, date_year, occurrenceStatus, source, geometry)
+
+# Recoveries
+df_recoveries <- blue_shark_filtered_recoveries %>%
+  mutate(
+    scientificName = "Prionace glauca",
+    decimalLongitude = RcLonX,
+    decimalLatitude = RcLatY,
+    date_year = as.numeric(RcYear),
+    eventDate = as.Date(RcDate),
+    occurrenceStatus = 1,
+    source = "ICCAT") %>%
+  mutate(
+    decimalLongitude = sf::st_coordinates(.)[, 1],
+    decimalLatitude = sf::st_coordinates(.)[, 2]) %>%
+  select(scientificName, decimalLongitude, decimalLatitude, date_year, eventDate, occurrenceStatus, source, geometry)
+
+# Combine both
+blue_shark_tagging <- bind_rows(df_releases, df_recoveries)
+
+saveRDS(blue_shark_tagging, here::here("data", "raw_data", "Tagging_ICCAT", "cleaned", paste0(start_year,"_",end_year), "blue_shark", "blue_shark_tagging.Rds"))
+```
+

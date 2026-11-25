@@ -1,0 +1,170 @@
+---
+title: "06_changes_native_highseas"
+author: "Júlia Petroski Olher"
+date: "2026-09-14"
+output: html_document
+editor_options:
+  chunk_output_type: console
+---
+
+```{r include=FALSE}
+library(raster)
+library(sf)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(here)
+```
+
+```{r}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+
+start_year <- "1984"
+end_year <- "2020"
+
+species_codes <- paste0("SP", 1:13)
+proj_dir <- here::here("product", "results_SCAMs", "projections", paste0(start_year, "_", end_year))
+# Final k values used in the manuscript (SP1-SP13).
+selected_k <- c(SP1 = 6, SP2 = 6, SP3 = 6, SP4 = 6, SP5 = 5, SP6 = 4, SP7 = 4,
+                SP8 = 6, SP9 = 6, SP10 = 7, SP11 = 4, SP12 = 4, SP13 = 4)
+
+out_dir <- here::here("product", "results_SCAMs", "projections", paste0(start_year, "_", end_year), "changes_summaries")
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+
+mask_list <- c(
+  SP4  = "FAO_South_Central_West_0.05.tif",
+  SP5  = "FAO_West_0.05.tif",
+  SP6  = "FAO_South_Central_West_0.05.tif",
+  SP7  = "FAO_South_Central_West_0.05.tif",
+  SP12 = "FAO_South_West_0.05.tif",
+  SP13 = "FAO_South_West_0.05.tif")
+
+sf::sf_use_s2(FALSE)
+eez_base <- st_read(here::here("data", "raw_data", "spatial", "eez_v12.shp"), quiet = TRUE)
+eez_base <- st_make_valid(eez_base)
+
+scenarios <- tibble(
+  hist_label = c("GFDL_hist", "GFDL_hist", "GFDL_hist", "GFDL_hist", "CNRM_hist", "CNRM_hist", "CNRM_hist", "CNRM_hist"),
+  scen_label = c("SSP1_2040s_GFDL", "SSP1_2060s_GFDL", "SSP3_2040s_GFDL", "SSP3_2060s_GFDL",
+                 "SSP1_2040s_CNRM", "SSP1_2060s_CNRM", "SSP3_2040s_CNRM", "SSP3_2060s_CNRM"),
+  scen_name  = c("GFDL SSP1-2.6 2040s", "GFDL SSP1-2.6 2060s", "GFDL SSP3-7.0 2040s", "GFDL SSP3-7.0 2060s",
+                "CNRM SSP1-2.6 2040s", "CNRM SSP1-2.6 2060s", "CNRM SSP3-7.0 2040s", "CNRM SSP3-7.0 2060s"))
+
+read_mask <- function(species_code) {
+  mask_file <- if (species_code %in% names(mask_list)) mask_list[[species_code]] else "FAO_Atlantic_raster_0.05.tif"
+  raster(here::here("data", "derived_data", mask_file))
+}
+```
+
+```{r}
+out_all <- list()
+counter <- 1
+
+for (sp in species_codes) {
+  cat("Running", sp, "\n")
+
+  # 1. Locate first reference raster file for the species
+  selection <- paste0("_k", selected_k[[sp]])
+  first_file <- file.path(proj_dir, "GFDL_hist", sp, paste0(sp, "_GFDL_hist", selection, ".tif"))
+  r_ref <- raster(first_file)
+
+  # 2. Read and crop species native range mask
+  m <- read_mask(sp)
+  if (!(sp %in% names(mask_list))) m <- crop(m, extent(xmin(m), 40, -60, 70))
+  m <- crop(m, r_ref)
+
+  # 3. Identify native range cells (where mask is not NA)
+  idx_native <- which(!is.na(values(m)))
+
+  # 4. Extract cell indices falling inside any EEZ
+  eez_sp <- suppressWarnings(st_crop(eez_base, xmin = xmin(m), xmax = xmax(m), ymin = ymin(m), ymax = ymax(m)))
+  eez_sp <- st_transform(eez_sp, crs = crs(r_ref))
+  eez_sp_sp <- as(eez_sp, "Spatial")
+  idx_eez_all <- cellFromPolygon(r_ref, eez_sp_sp) |> unlist() |> unique()
+
+  # 5. Identify High Seas cells (within native range, but outside all EEZs)
+  idx_high_seas <- setdiff(idx_native, idx_eez_all)
+
+  regions_list <- list(
+    Native_Range = idx_native,
+    High_Seas    = idx_high_seas
+  )
+
+  out_sp <- list()
+  k <- 1
+
+  # 6. Loop through historical models and future scenarios
+  for (hist_lab in unique(scenarios$hist_label)) {
+    hist_file <- list.files(
+      file.path(proj_dir, hist_lab, sp),
+      pattern = paste0("^", sp, "_", hist_lab, selection, "\\.tif$"),
+      full.names = TRUE)[1]
+
+    r_hist <- raster(hist_file)
+    hist_vals <- values(r_hist)
+
+    sc_use <- scenarios[scenarios$hist_label == hist_lab, ]
+
+    for (j in seq_len(nrow(sc_use))) {
+      scen_file <- list.files(
+        file.path(proj_dir, sc_use$scen_label[j], sp),
+        pattern = paste0("^", sp, "_", sc_use$scen_label[j], selection, "\\.tif$"),
+        full.names = TRUE)[1]
+
+      r_scen <- raster(scen_file)
+
+      if (!compareRaster(r_hist, r_scen, stopiffalse = FALSE)) {
+        warning("Unaligned rasters for ", sp, " - ", sc_use$scen_label[j], ". Skipping.")
+        next
+      }
+
+      scen_vals <- values(r_scen)
+
+      # Process Native_Range and High_Seas
+      for (reg_name in names(regions_list)) {
+        idx <- regions_list[[reg_name]]
+        if (length(idx) == 0) next
+
+        hist_sub <- hist_vals[idx]
+        scen_sub <- scen_vals[idx]
+
+        valid_both <- !is.na(hist_sub) & !is.na(scen_sub)
+        hist_use <- hist_sub[valid_both]
+        scen_use <- scen_sub[valid_both]
+
+        if (length(hist_use) == 0) next
+
+        hist_mean <- mean(hist_use)
+        scen_mean <- mean(scen_use)
+        diff_vals <- scen_use - hist_use
+
+        res_df <- data.frame(
+          species    = sp,
+          region     = reg_name,
+          MRGID      = NA_integer_,
+          EEZ        = NA_character_,
+          scenario   = sc_use$scen_name[j],
+          hist_mean  = round(hist_mean, 5),
+          scen_mean  = round(scen_mean, 5),
+          pct_change = round(100 * (scen_mean - hist_mean) / hist_mean, 5),
+          diff_min   = round(min(diff_vals), 5),
+          diff_max   = round(max(diff_vals), 5)
+        )
+
+        out_sp[[k]] <- res_df
+        k <- k + 1
+
+        out_all[[counter]] <- res_df
+        counter <- counter + 1
+      }
+    }
+  }
+
+  results_sp <- bind_rows(out_sp)
+  saveRDS(results_sp, file = file.path(out_dir, paste0(sp, "_changes_native_highseas.rds")))
+}
+
+results_all <- bind_rows(out_all)
+saveRDS(results_all, file = file.path(out_dir, "percentage_changes_native_highseas.rds"))
+```
+

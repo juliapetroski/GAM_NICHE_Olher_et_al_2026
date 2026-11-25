@@ -1,0 +1,195 @@
+---
+title: "02_maps_historical_CNRM_GFDL"
+author: "Júlia Petroski Olher"
+date: "2025-04-28"
+output: html_document
+editor_options: 
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+# Script information
+With this script we generate a stack with all variables of the future scenarios from CNRM and GFDL and predict with the models calibrated with the hindcast data.
+
+# Loading required libraries
+```{r}
+library(sf)           # for reading shapefiles
+library(raster)       # for raster operations
+library(here)         # for reproducible workflows
+library(sp)           # for spatial operations
+library(HH)           # for VIF (Variance Inflation Factor) calculations
+library(ggplot2)      # for plots
+library(gridExtra)    # for multiple plots
+library(dplyr)        # for data manipulation
+library(RColorBrewer) # for plotting colors
+library(fields)       # for image plotting
+library(marmap)       # for mapping world
+library(maptools)     # for mapping
+library(tidyverse)    # for general data manipulation
+library(scam) 
+library(maps)         # map world
+library(raster)
+library(RColorBrewer) #color palette
+library(ggpubr)
+```
+
+#PREDICT TO FUTURE PERIODS----------
+# Loading species informations and presences period
+```{r}
+species <- read.csv(here::here ("data", "raw_data", "species", "Brazilian_spp.csv"))
+
+#select and rename columns
+species_clean <- species %>% 
+  dplyr::select (SP, Taxonkey, CommonName, validated_names, mean_no_bs)%>% 
+  dplyr::rename (taxon_key = "Taxonkey", 
+          common_name = "CommonName",
+          SN = "validated_names")
+
+start_year = 1984 #1979, 1984, 1989
+end_year = 2020 #2015, 2020, 2025
+
+rm(species)
+
+# Final k values used in the manuscript (SP1-SP13).
+selected_k <- c(SP1 = 6, SP2 = 6, SP3 = 6, SP4 = 6, SP5 = 5, SP6 = 4, SP7 = 4,
+                SP8 = 6, SP9 = 6, SP10 = 7, SP11 = 4, SP12 = 4, SP13 = 4)
+```
+
+#Loading environmental variables that are in a rasterStack
+```{r}
+model_names <- c("SSP1_2040s_CNRM", 
+                 "SSP3_2040s_CNRM", 
+                 "SSP1_2060s_CNRM", 
+                 "SSP3_2060s_CNRM", 
+                 "SSP1_2040s_GFDL", 
+                 "SSP3_2040s_GFDL", 
+                 "SSP1_2060s_GFDL", 
+                 "SSP3_2060s_GFDL")
+
+env_list <- list()
+
+for (model_name in model_names) {
+
+  #Loading environmental variables that are in a rasterStack
+  mylayers <- stack(here::here("data", "derived_data", "outputs_for_modelling", "variables", "combined_variables", paste0("environmental_stack_", model_name, ".tif")))
+  #summary(mylayers)
+
+  # We transform the environmental data set first into a data frame, and then into a SpatialDataFrame
+  env_dataframe <- raster::as.data.frame(mylayers, xy = TRUE)
+  #summary(env_dataframe)
+
+  var_names <- c('x', 'y',
+               'MLD',
+               "CHL_5", "CHL_200",
+               'N3_5', 'N3_200',
+               'SAL_5', 'SAL_50', 'SAL_100', 'SAL_200', 'SAL_500',
+               'TEMP_5av', 'TEMP_50av', 'TEMP_100av', 'TEMP_200av', 'TEMP_500av',
+                "TEMP_5min", "TEMP_50min", "TEMP_100min", "TEMP_200min", "TEMP_500min",
+               "TEMP_5max", "TEMP_50max", "TEMP_100max", "TEMP_200max", "TEMP_500max",
+               "DNC",
+               'BATHY',
+               'log_CHL5', 'log_CHL200') 
+
+  names(env_dataframe) <- var_names
+  env_dataframe <- env_dataframe %>% 
+    na.omit() %>%
+    filter(BATHY <= 0) %>%
+    dplyr::select(-N3_5, -N3_200, -CHL_5, -CHL_200, -SAL_500, -TEMP_500av, -TEMP_500max, -TEMP_500min)
+
+  env_list[[model_name]] <- env_dataframe
+}
+
+```
+
+# We load the selected model and predict into the whole environmental data
+```{r include=FALSE}
+for (model_name in model_names) {
+  env_dataframe <- env_list[[model_name]]
+
+  for (i in seq_len(nrow(species_clean))) {
+    print(i)
+    # Load model SCAM 
+    k <- selected_k[[paste0("SP", i)]]
+    model_path <- here::here("data", "derived_data", "models_sp00001",
+                             paste0(start_year, "_", end_year),
+                             paste0("model_SP", i, "_k", k, ".RData"))
+  
+    load(model_path)
+
+    model <- get(paste0("model_SP", i, "_k", k))$smod[[length(get(paste0("model_SP", i, "_k", k))$smod)]]
+
+    # Predict
+    pred <- predict(model, newdata = env_dataframe, type = "response", se.fit = TRUE)
+
+    env_dataframe$fit <- pred$fit
+    env_dataframe$se.fit <- pred$se.fit
+
+    dir.create(here::here("product", "results_SCAMs", "projections",
+                      paste0(start_year, "_", end_year),
+                      model_name,
+                      paste0("SP", i)),
+           recursive = TRUE, showWarnings = FALSE)
+
+    # save(env_dataframe,
+    #  file = here::here("product", "results_SCAMs", "projections",
+    #                    paste0(start_year, "_", end_year),
+    #                    model_name,
+    #                    paste0("SP", i), paste0("SP", i, ".RData")))
+    
+    # Create raster stack with fit and se.fit
+    r_stack <- stack(
+      rasterFromXYZ(env_dataframe[, c("x", "y", "fit")]),
+      rasterFromXYZ(env_dataframe[, c("x", "y", "se.fit")]))
+
+    # Name the layers
+    names(r_stack) <- c("fit", "se.fit")
+
+    # Set coordinate reference system (CRS)
+    crs(r_stack) <- CRS("+proj=longlat +datum=WGS84")
+
+    # Save the multi-band raster
+    writeRaster(r_stack,
+              filename = here::here("product", "results_SCAMs", "projections",
+                              paste0(start_year, "_", end_year),
+                              model_name, paste0("SP", i),
+                              paste0("SP", i, "_",  model_name, "_k", k,
+                              ".tif")),
+              format = "GTiff", overwrite = TRUE)
+    
+    #Load PA data
+    load(here::here("data", "derived_data", "outputs_for_modelling",
+            "PAdata_with_env", paste0(start_year, "_", end_year),
+            paste0("PAdata_with_env_SP", i, ".RData")))
+
+    data <- get(paste0("SP", i, "_data"))
+    data <- st_as_sf(data)
+
+    proj_map <- ggplot() +
+      geom_raster(data = subset(env_dataframe, !is.na(fit)),
+                aes(x, y, fill = fit)) +
+      scale_fill_gradient2(low = "blue", mid = "orange", high = "red",
+                         midpoint = 0.5, limits = c(0, 1)) +
+      ggtitle(paste0("Occurrence probability - SP", i)) +
+      geom_point(data = subset(data %>% mutate(LON = st_coordinates(.)[,1], LAT = st_coordinates(.)[,2]), OccStatus == 1), aes(x = LON, y = LAT), col = 1, size = 0.3) +
+      #geom_point(data = subset(data %>% mutate(LON = st_coordinates(.)[,1], LAT = st_coordinates(.)[,2]), OccStatus == 0), aes(x = LON, y = LAT), col = 2, shape = 4, size = 0.3) +
+      theme_pubclean(base_size = 14) +
+      theme(panel.background = element_blank(),
+          plot.title = element_text(face = "italic"),
+          axis.text.x = element_text(size = 10),
+          axis.text.y = element_text(size = 10),
+          legend.position = "right") +
+      labs(y = "latitude", x = "longitude")
+
+    #Save map
+    ggsave(filename = paste0("SP", i, "_k", k, ".png"),
+         plot = proj_map, device = "tiff",
+         path = here::here("product", "results_SCAMs", "projections",
+                     paste0(start_year, "_", end_year), model_name, paste0("SP", i)),
+         height = 22, width = 30, units = "cm", dpi = 300)
+  }
+}
+```
+

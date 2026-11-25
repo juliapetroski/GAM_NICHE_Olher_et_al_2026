@@ -1,0 +1,329 @@
+---
+title: "00_get_species_data_obis_gbif"
+author: "Julia Petroski based on script from Guillem Chust, Eduardo Ramirez-Romero, Leire Ibaibarriaga, and Mireia Valle from 2021-06-01"
+date: "2025-01-19"
+output: html_document
+editor_options: 
+  chunk_output_type: console
+---
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+Script to download species distribution data from GBIF/OBIS. Also, reads the occurrence data we have downloaded and corrects the dates, removes occurrences with no recording date and those occurrences recorded before 1985. 
+
+### Loading required libraries
+```{r}
+# Libraries for Spatial data 
+#install.packages("rSDM", repos = c("https://pakillo.r-universe.dev", "https://cloud.r-project.org"))
+library(raster)
+library(terra)
+library(sf) #old library(rgeos)
+library(sp)
+library(ggplot2)
+library(maptools)
+library(plyr)
+library(tidyverse)
+library(rSDM)
+
+# Libraries for reading data
+library(readxl)
+library(data.table)
+library(dplyr)
+library(lubridate)
+
+# Specific libraries to get the occurrence data
+#install.packages("robis") # https://cran.r-project.org/web/packages/robis/robis.pdf
+library(robis)
+library (rgbif)
+library(rfishbase)
+
+# Library for reproducible workflow
+library(here)
+
+# Library to get various R Programming Tools
+library(gtools)
+
+```
+
+### Reading species list
+```{r}
+# Reading species list
+species <- read.csv(here::here ("data", "raw_data", "species", "Brazilian_spp.csv"))
+head(species)
+
+#select and rename columns
+species_clean <- species %>% 
+  dplyr::select (SP, Taxonkey, CommonName, validated_names, mean_no_bs)%>% 
+  dplyr::rename (taxon_key = "Taxonkey", 
+          common_name = "CommonName",
+          SN = "validated_names")
+
+#Load study area
+FAO_Atl_raster <- raster(here::here("data", "derived_data", "FAO_Atlantic_raster_0.05.tif"))
+plot(FAO_Atl_raster)
+
+start_year = 1984 #1979, 1984, 1989
+end_year = 2020 #2015, 2020, 2025
+
+# Create output directories
+dir.create(here::here("data", "derived_data", "01_species_occurrences", "00_fish_and_benthos", "raw"), recursive = TRUE, showWarnings = FALSE)
+dir.create(here::here("data", "derived_data", "01_species_occurrences", "00_fish_and_benthos", "clean", "interpolated_focal", paste0(start_year, "_", end_year)), recursive = TRUE, showWarnings = FALSE)
+dir.create(here::here("product", "figures_occurences", "00. interpolated_focal", paste0(start_year, "_", end_year)), recursive = TRUE, showWarnings = FALSE)
+```
+
+# Loop for getting the species occurrence data
+```{r}
+for (i in 1:nrow(species_clean)){
+  ##Download occurrence data from OBIS and GBIF using scientific name and save
+  mydata.obis.r<-robis::occurrence(scientificname=species_clean$SN[i],absence="include")
+  message("Data from obis gathered for SP: ", i)
+  assign(paste0("SP",i, "_mydata_obis"), mydata.obis.r)
+  save(list=paste0("SP",i, "_mydata_obis"), file = here::here ("data", "derived_data", "01_species_occurrences", "00_fish_and_benthos", "raw", paste0("SP",i, "_mydata_obis.RData")))
+  
+  mydata.gbif.r<-occ_data(scientificName=species_clean$SN[i], hasCoordinate = TRUE, limit=100000)$data
+  message("Data from gbif gathered for SP: ", i)
+  assign(paste0("SP",i, "_mydata_gbif"), mydata.gbif.r)
+  save(list=paste0("SP",i, "_mydata_gbif"), file = here::here ("data", "derived_data", "01_species_occurrences", "00_fish_and_benthos", "raw", paste0("SP",i, "_mydata_gbif.RData")))
+
+}
+```
+
+
+# Clean occurrences using the final interpolated environmental grid (0.05 degrees)
+```{r}
+# Opening GBIF and OBIS occurrences already downloaded and selecting variables
+number_occ_all <- vector("list", nrow(species_clean))
+
+for (i in 1:nrow(species_clean)){
+  mydata.obis.name <- load(here::here("data", "derived_data", "01_species_occurrences", "00_fish_and_benthos", "raw", paste0("SP", i, "_mydata_obis.RData")))
+  mydata.obis <- get(mydata.obis.name)
+
+  mydata.obis <- mydata.obis %>%
+    dplyr::select(
+      dplyr::any_of(c("scientificName", "decimalLongitude", "decimalLatitude", "date_year", "year", "month", "day", "eventDate", "depth", "dataset_id", "bathymetry", "occurrenceStatus", "absence", "sst")))
+
+  if (!"occurrenceStatus" %in% names(mydata.obis)) {
+    mydata.obis <- mydata.obis %>%
+      dplyr::mutate(occurrenceStatus = NA_character_)
+  }  
+  
+  mydata.obis <- mydata.obis %>%
+  dplyr::mutate(
+    date_year = as.numeric(date_year),
+    year = as.numeric(year),
+    occurrenceStatus = dplyr::case_when(
+      is.na(occurrenceStatus) & absence %in% c(FALSE, "FALSE", "false") ~ "present",
+      TRUE ~ occurrenceStatus),
+    occurrenceStatus = dplyr::case_when(
+      is.na(occurrenceStatus) & absence %in% c(TRUE, "TRUE", "true") ~ "absent",
+      TRUE ~ occurrenceStatus),    
+    date_year = dplyr::coalesce(date_year, year)) %>%
+  dplyr::select(-year) %>%
+  dplyr::select(-absence) %>%
+  mutate(source = paste0("obis.org"))
+  
+  occ_raw_obis <- nrow(mydata.obis)  
+  
+  mydata.gbif.name <- load(here::here ("data", "derived_data", "01_species_occurrences", "00_fish_and_benthos", "raw", paste0("SP",i, "_mydata_gbif.RData")))
+  mydata.gbif <- get(mydata.gbif.name)
+  
+  mydata.gbif <- mydata.gbif %>% 
+    dplyr::select(c("scientificName", "decimalLongitude", "decimalLatitude","year","month","day","eventDate","depth", "datasetKey", "occurrenceStatus"))
+
+  ##Arrange GBIF to the same columns number in order to join both tables
+  gbif.bathymetry <-matrix(data=NA,nrow=dim(mydata.gbif)[1],ncol=1)
+  gbif.sst<-matrix(data=NA,nrow=dim(mydata.gbif)[1],ncol=1)
+  mydata.gbif<-cbind(mydata.gbif,gbif.bathymetry,gbif.sst)
+
+  names(mydata.gbif)<-c("scientificName", "decimalLongitude", "decimalLatitude",
+                      "date_year","month","day","eventDate", "depth","dataset_id", "occurrenceStatus", "bathymetry","sst")
+
+  mydata.gbif <- mydata.gbif %>% mutate(source = paste0("gbif.org"))
+  occ_raw_gbif <- nrow(mydata.gbif) 
+
+  ##Join OBIS and GBIF
+  mydata.fus <- rbind(mydata.obis, mydata.gbif)
+  mydata.fus <- mydata.fus %>% 
+    dplyr::rename(datasetKey = "dataset_id")
+
+  ###Change and correct date format
+  mydata.fus$eventDate_raw <- mydata.fus$eventDate
+  mydata.fus$eventDate <- ifelse(grepl("^[0-9]{4}.*/", mydata.fus$eventDate_raw), sub("/.*$", "", mydata.fus$eventDate_raw), mydata.fus$eventDate_raw)
+  mydata.fus$eventDate <- gsub("Z$", "", mydata.fus$eventDate)
+  mydata.fus$eventDate <- gsub("T", " ", mydata.fus$eventDate)
+  mydata.fus$eventDate <- gsub("[+-][0-9]{2}:[0-9]{2}$", "", mydata.fus$eventDate)
+  mydata.fus$eventDate <- parse_date_time(mydata.fus$eventDate, orders = c("Y-m-d H:M:S", "Y-m-d H:M", "Y-m-d", "Y/m/d H:M:S", "Y/m/d H:M", "Y/m/d", "d/m/Y H:M:S", "d/m/Y H:M", "d/m/Y", "d-m-Y H:M:S", "d-m-Y H:M", "d-m-Y", "m/d/Y H:M:S", "m/d/Y H:M", "m/d/Y", "d/m/y", "Ymd HMS", "Ymd HM", "Ymd", "dmY HMS", "dmY HM", "dmY", "Y-m", "Y/m", "Y"), tz = "UTC")
+  mydata.fus$eventDate <- as.Date(mydata.fus$eventDate)
+
+  ####Fill out month and date_year if there is NA and if eventDate is not a NA
+  mydata.fus$date_year <- ifelse(is.na(mydata.fus$date_year) & !is.na(mydata.fus$eventDate), as.numeric(format(mydata.fus$eventDate, "%Y")), mydata.fus$date_year)
+  mydata.fus$date_year <- ifelse(is.na(mydata.fus$date_year) & grepl("^[0-9]{4}", mydata.fus$eventDate_raw), as.numeric(sub("^([0-9]{4}).*$", "\\1", mydata.fus$eventDate_raw)), mydata.fus$date_year)
+  mydata.fus$month <- ifelse(is.na(mydata.fus$month) & !is.na(mydata.fus$eventDate), as.numeric(format(mydata.fus$eventDate, "%m")), mydata.fus$month)
+  mydata.fus$month <- as.numeric(mydata.fus$month)
+
+  joined_occ <- nrow(mydata.fus)  
+  occ_no_date <- sum(is.na(mydata.fus$eventDate))  
+  occ_no_year <- sum(is.na(mydata.fus$date_year))
+
+  ##Removing occurrences with no data about collection date and keeping only those records collected after 1984 and before 2020
+  mydata.fus <- filter(mydata.fus, !is.na(date_year) & date_year > start_year & date_year < end_year)
+  occ_after_date <- nrow(mydata.fus)
+  
+  ##Removing duplicate coordenates
+  mydata.fus <- mydata.fus %>%
+  dplyr::mutate(
+    decimalLongitude = round(decimalLongitude, 5),
+    decimalLatitude = round(decimalLatitude, 5)) %>%
+  dplyr::distinct(decimalLongitude, decimalLatitude, .keep_all = TRUE)
+
+  unique_occ_after_date <- nrow(mydata.fus)
+
+  ##Prepare coordinate format and projection to be able to use environmental data area resampled to 0.05º and only Atlantic extension
+  ptos <- st_as_sf(mydata.fus, coords = c("decimalLongitude", "decimalLatitude"), crs = 4326, remove=FALSE)
+
+  ##Load rasters
+  raster_layer <- rast(here::here("data", "derived_data", "outputs_for_modelling",
+                                "variables", "NEMO-ERSEM", "TEMP_interpolated",
+                                "Hindcast", "0.5m", "annual_mean_temperature_raster.tif"))
+
+  bathy_layer <- rast(here::here("data", "derived_data", "outputs_for_modelling",
+                               "variables", "BATHY", "bathy_Atl_res_0.05.tif"))
+  
+  dnc_raster <- rast(here::here("data", "derived_data", "outputs_for_modelling",
+                              "variables", "DNC", "DNC_res_0.05.tif"))
+
+  ##Valid cells must have temperature, bathy < 0, and DNC > 0
+  valid_raster <- terra::ifel(!is.na(raster_layer) &
+                            !is.na(bathy_layer) &
+                            bathy_layer < 0 &
+                            !is.na(dnc_raster) &
+                            dnc_raster > 0, 1, NA)
+
+  ptos <- st_transform(ptos, crs = crs(raster_layer))
+  coords_ptos <- st_coordinates(ptos)
+  ptos$decimalLongitude <- coords_ptos[, 1]
+  ptos$decimalLatitude <- coords_ptos[, 2]
+
+  ##Extract environmental values
+  temp_values <- terra::extract(raster_layer, vect(ptos))
+  bathy_values <- terra::extract(bathy_layer, vect(ptos))
+  dnc_values <- terra::extract(dnc_raster, vect(ptos))
+
+  ptos$temp <- temp_values[, 2]
+  ptos$bathy_raster <- bathy_values[, 2]
+  ptos$dnc <- dnc_values[, 2]
+
+  ##Filter valid and invalid points
+  valid_points_before_move <- ptos[!is.na(ptos$temp) &
+                                 !is.na(ptos$bathy_raster) &
+                                 ptos$bathy_raster < 0 &
+                                 !is.na(ptos$dnc) &
+                                 ptos$dnc > 0, ]
+
+  not_valid_points_before_move <- ptos[is.na(ptos$temp) |
+                                     is.na(ptos$bathy_raster) |
+                                     ptos$bathy_raster >= 0 |
+                                     is.na(ptos$dnc) |
+                                     ptos$dnc <= 0, ]
+
+  n_valid_points_before_move <- nrow(valid_points_before_move)
+  n_not_valid_points_before_move <- nrow(not_valid_points_before_move)
+
+  ##Move points close to the coastline (<10 km) to the nearest valid cell
+  if (nrow(not_valid_points_before_move) > 0) {
+    moved_points <- rSDM::points2nearestcell(locs = not_valid_points_before_move,
+                                           ras = valid_raster,
+                                           distance = 10000,
+                                           move = TRUE,
+                                           table = FALSE,
+                                           map = "none")
+
+  moved_points <- st_as_sf(moved_points)
+  moved_points <- st_transform(moved_points, crs = crs(raster_layer))
+  coords_moved <- st_coordinates(moved_points)
+  moved_points$decimalLongitude <- coords_moved[, 1]
+  moved_points$decimalLatitude <- coords_moved[, 2]
+
+  moved_temp_values <- terra::extract(raster_layer, vect(moved_points))
+  moved_bathy_values <- terra::extract(bathy_layer, vect(moved_points))
+  moved_dnc_values <- terra::extract(dnc_raster, vect(moved_points))
+
+  moved_points$temp <- moved_temp_values[, 2]
+  moved_points$bathy_raster <- moved_bathy_values[, 2]
+  moved_points$dnc <- moved_dnc_values[, 2]
+
+  moved_valid_points <- moved_points[!is.na(moved_points$temp) &
+                                     !is.na(moved_points$bathy_raster) &
+                                     moved_points$bathy_raster < 0 &
+                                     !is.na(moved_points$dnc) &
+                                     moved_points$dnc > 0, ]
+
+  not_valid_points <- moved_points[is.na(moved_points$temp) |
+                                   is.na(moved_points$bathy_raster) |
+                                   moved_points$bathy_raster >= 0 |
+                                   is.na(moved_points$dnc) |
+                                   moved_points$dnc <= 0, ]
+} else {
+  moved_valid_points <- not_valid_points_before_move
+  not_valid_points <- not_valid_points_before_move
+}
+
+  valid_points <- rbind(valid_points_before_move, moved_valid_points)
+  n_moved_points <- nrow(moved_valid_points)
+  final_occ <- nrow(valid_points)
+  final_not_valid_occ <- nrow(not_valid_points)
+
+  # Saving shapefiles of the valid and invalid points 
+  st_write(valid_points_before_move, dsn = here::here("product", "figures_occurences", "00. interpolated_focal", paste0(start_year,"_",end_year), paste0("SP", i, "_valid_points_before_move.shp")), delete_layer = TRUE)
+  st_write(not_valid_points_before_move, dsn = here::here("product", "figures_occurences", "00. interpolated_focal", paste0(start_year,"_",end_year), paste0("SP", i, "_not_valid_points_before_move.shp")), delete_layer = TRUE)
+  st_write(valid_points, dsn = here::here("product", "figures_occurences", "00. interpolated_focal", paste0(start_year,"_",end_year), paste0("SP", i, "_valid_points.shp")), delete_layer = TRUE)
+  st_write(not_valid_points, dsn = here::here("product", "figures_occurences", "00. interpolated_focal", paste0(start_year,"_",end_year), paste0("SP", i, "_not_valid_points.shp")), delete_layer = TRUE)
+
+  png(here::here("product", "figures_occurences", "00. interpolated_focal", paste0(start_year,"_",end_year), paste0("SP", i, "_plot_before_move.png")), width = 3500, height = 2700, res = 300)
+  plot(bathy_layer, main = paste0("Before move: valid (black - ",
+                                   n_valid_points_before_move,") x not valid (red - ",
+                                   n_not_valid_points_before_move,") SP ", i))
+  plot(st_geometry(not_valid_points_before_move), add = TRUE, col = "red", pch = 16, cex = 0.2)
+  plot(st_geometry(valid_points_before_move), add = TRUE, col = "black", pch = 16, cex = 0.2)
+  dev.off()
+
+  png(here::here("product", "figures_occurences", "00. interpolated_focal", paste0(start_year,"_",end_year), paste0("SP", i, "_plot_after_move2.png")), width = 3500, height = 2700, res = 300)
+  plot(bathy_layer, main = paste0("After move: valid (black - ",
+                                   final_occ,") x not valid (red - ",
+                                   final_not_valid_occ,") x moved (blue - ",
+                                   n_moved_points,") SP ", i))
+  plot(st_geometry(not_valid_points), add = TRUE, col = "red", pch = 16, cex = 0.2)
+  plot(st_geometry(valid_points), add = TRUE, col = "black", pch = 16, cex = 0.2)
+  plot(st_geometry(moved_valid_points), add = TRUE, col = "blue", pch = 16, cex = 0.2)
+  dev.off()
+
+  # Create the table number_occ
+  number_occ <- data.frame(SP = paste0("SP", i),
+                           occ_raw_gbif = occ_raw_gbif,
+                           occ_raw_obis = occ_raw_obis,
+                           joined_occ = joined_occ,
+                           occ_no_date = occ_no_date,
+                           occ_no_year = occ_no_year,
+                           occ_after_date = occ_after_date,
+                           unique_occ_after_date = unique_occ_after_date,
+                           valid_occ_before_move = n_valid_points_before_move,
+                           not_valid_occ_before_move = n_not_valid_points_before_move,
+                           moved_occ = n_moved_points,
+                           yuri_interpolated_focal_Atl_occ = final_occ,
+                           final_occ = final_occ,
+                           final_not_valid_occ = final_not_valid_occ)
+  write.csv(number_occ, file = here::here("data", "derived_data", "01_species_occurrences", "00_fish_and_benthos", "clean", "interpolated_focal", paste0(start_year,"_",end_year), paste0("SP", i, "_number_occ.csv")), row.names = FALSE)
+  
+  number_occ_all[[i]] <- number_occ
+
+  assign(paste0("SP", i), valid_points)
+  save(list = paste0("SP", i), file = here::here("data", "derived_data", "01_species_occurrences", "00_fish_and_benthos", "clean", "interpolated_focal",
+                                                 paste0(start_year,"_",end_year),
+                                                 paste0("SP", i, ".RData")))
+}
+
+number_occ_all <- dplyr::bind_rows(number_occ_all)
+write.csv(number_occ_all, file = here::here("data", "derived_data", "01_species_occurrences", "00_fish_and_benthos", "clean", "interpolated_focal", paste0(start_year,"_",end_year), "all_species_number_occ.csv"), row.names = FALSE)
+```
+

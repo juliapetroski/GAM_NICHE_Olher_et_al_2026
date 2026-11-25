@@ -1,0 +1,1557 @@
+---
+title: "00_environmental_variables_NEMO-ERSEM"
+author: "Júlia Petroski Olher. Based on script from Eduardo Ramirez Romero, Mireia Valle and Leire Ibaibarriaga"
+date: "2025-03-25"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE, include = FALSE)
+```
+
+### Loading required libraries
+```{r, include=FALSE}
+library(sf)
+library (here) # Libraries for reproducible workflow
+library(sp) # spatial analysis
+library(raster) #aggregate
+library(marmap)  #getNOAA.bathy
+library(tidyverse) #several functions
+library(ncdf4)      # To read NetCDF files
+library(ncmeta)
+```
+
+### Settings
+```{r}
+nemo_path <- Sys.getenv("NEMO_ERSEM_PATH", unset = here::here("NEMO-ERSEM_external")) # Set NEMO_ERSEM_PATH to use an external drive
+model_years <- list(Hindcast = 1990:2014, CNRM_hist = 1990:2014, GFDL_hist = 1990:2014,
+                    SSP1_2040s_CNRM = 2040:2049, SSP1_2060s_CNRM = 2060:2069,
+                    SSP3_2040s_CNRM = 2040:2049, SSP3_2060s_CNRM = 2060:2069,
+                    SSP1_2040s_GFDL = 2040:2049, SSP1_2060s_GFDL = 2060:2069,
+                    SSP3_2040s_GFDL = 2040:2049, SSP3_2060s_GFDL = 2060:2069)
+```
+
+### Study area
+
+#### Reading FAO spatial multipolygon. Skip this part if you already generated the FAO_Atl_raster
+```{r}
+FAO <- st_read(here::here("data", "raw_data", "FAO_Areas", "FAO_AREAS.shp"))
+
+#Selecting Atlantic FAO regions
+FAO_Atl <- FAO[FAO$OCEAN=="Atlantic",]
+
+
+#remove Black Sea subarea
+Black_Sea <- FAO_Atl[FAO_Atl$ID=="20",]
+
+## Find the 'difference', i.e. reverse of st_intersection
+# transform to sf object
+Black_Sea.sf <- st_as_sf(Black_Sea)
+FAO_Atl.sf <- st_as_sf(FAO_Atl)
+
+# remove the black see
+FAO_Atl_no_black_sea <- st_difference(FAO_Atl.sf,Black_Sea.sf) %>% 
+  dplyr::select (F_AREA)
+
+#transform to spatial polygons dataframe
+FAO_Atl_no_black_sea <- sf::as_Spatial(FAO_Atl_no_black_sea)
+
+#Save shp 
+raster::shapefile(x = FAO_Atl_no_black_sea, file = here::here("data", "raw_data", "FAO_Areas", "FAO_Atl.shp"), overwrite=TRUE)
+
+# dissolve the polygons
+FAO_Atl_no_black_sea_dissolved <- aggregate(FAO_Atl_no_black_sea)
+#plot(FAO_Atl_no_black_sea_dissolved)
+
+FAO_Atl_dissolved <- FAO_Atl_no_black_sea_dissolved
+
+# Ploting selected FAO regions
+plot(FAO_Atl_dissolved)
+
+
+raster_template <- raster(extent(FAO_Atl_dissolved), res = 0.05, crs = st_crs(FAO)$proj4string)
+FAO_Atl_raster <- rasterize(FAO_Atl_dissolved, raster_template)
+plot(FAO_Atl_raster)
+
+writeRaster(FAO_Atl_raster, here::here("data", "derived_data", "FAO_Atlantic_raster_0.05.tif"), format = "GTiff", overwrite = TRUE)
+```
+
+#### Reading your study area - FAO_Atl_raster
+```{r include = FALSE}
+FAO_Atl_raster <- raster(here::here("data", "derived_data", "FAO_Atlantic_raster_0.05.tif"))
+plot(FAO_Atl_raster)
+```
+
+# Environmental data
+
+Many of the environmental data came from outputs of the biogeochemical model NEMO-ERSEM at quarter-degree resolution. A 2×2 factorial design combined two CMIP6 SSP climate scenarios—SSP1-2.6 and SSP3-7.0—with atmospheric forcing from two ESMs, CNRM-CM6-1-HR and GFDL-ESM4, and access to the data was provided to us by Yuri Artioli within the scope of the Mission Atlantic Project. For more details, see:
+
+Artioli, Y., Katavouta, A., Holt, J., Harle, J., Galli, G., Mora, L., Merillet, L., Conchon, A. 2023. Deliverable 6.2 - 2020-2070 Future Projections (NEMO-ERSEM & SEAPODYM). Mission Atlantic Project Report, Work Package 6 - Dynamics of ecosystem state and resources. www.missionatlantic.eu
+
+## 2D and 3D variables
+
+### 1. Bathymetry (seabed) (m)
+
+#### Downloading world's oceans bathymetry data from NOAA, masking to FAO Atlantic raster and saving it
+
+```{r}
+options(timeout = 600)
+bathy <- getNOAA.bathy(lon1 = -97.9, lon2 =68.6, lat1 = 90, lat2 =-83.5, resolution = 3, keep = TRUE, path = here::here ("data", "raw_data", "variables", "BATHY")) #downloading with a resolution of 3 minutes, which is approx to 0.05 degrees
+
+bathy_raster <- marmap::as.raster(bathy) # Transform the bathymetry to raster format 
+crs(bathy_raster) <- raster::crs(FAO_Atl_raster)
+bathy_raster_resampled <- resample(bathy_raster, FAO_Atl_raster, method = "bilinear")
+bathy_raster_mask <- mask(bathy_raster_resampled, FAO_Atl_raster)
+    
+plot(bathy_raster_mask)
+writeRaster(bathy_raster_mask,
+             filename=here::here ("data", "derived_data", "outputs_for_modelling", "variables", "BATHY", "bathy_Atl_res_0.05.tif"), format="GTiff", overwrite=TRUE)
+```
+
+### 2. Distance to the Nearest Coast (DNC) (km)
+
+#### To run this part you need download the Distance to the Nearest Coast as a GeoTiff (<https://oceancolor.gsfc.nasa.gov/resources/docs/distfromcoast/>). Here I'm using the interpolated 0.01-degree GeoTiff GMT intermediate. Units: kilometers from ocean coast, with uncertainty of 1 km.  > 0 is ocean, < 0 is land, 0 is the coastline. Coast defined as GMT mapping software intermediate coastline computation performed in GMT at 0.04 degrees, with a bilinear interpolation to 0.01 degrees. Here I'm resample to 0.05 degrees to match the resolution of the others environmental variables used.
+
+```{r}
+DNC_0.01 <- raster(here::here("data", "derived_data", "outputs_for_modelling", "variables", "DNC", "GMT_intermediate_coast_distance_01d.tif"))
+plot(DNC_0.01)
+
+crs(DNC_0.01) <- raster::crs(FAO_Atl_raster)
+DNC_0.01_resampled <- resample(DNC_0.01, FAO_Atl_raster, method = "bilinear") #Resampling to 0.05º
+DNC_mask <- mask(DNC_0.01_resampled, FAO_Atl_raster) #masking to the Atlantic study area
+    
+plot(DNC_mask)
+writeRaster(DNC_mask,
+             filename=here::here ("data", "derived_data", "outputs_for_modelling", "variables", "DNC", "DNC_res_0.05.tif"), format="GTiff", overwrite=TRUE)
+```
+
+### 3. Mixed Layer Depth (MLD) (m)
+From NEMO-ERSEM outputs.
+
+
+#### Define paths to MLD data
+```{r}
+# Define paths to data on external drive
+## Historical periods
+cnrm_hist_path <- file.path(nemo_path, "MLD", "CNRM_hist")
+gfdl_hist_path <- file.path(nemo_path, "MLD", "GFDL_hist")
+
+## Hindcast period
+hindcast_path <- file.path(nemo_path, "Hindcast", "MLD")
+
+## Future periods
+ssp1_2040s_cnrm_path <- file.path(nemo_path, "MLD", "CNRM_ssp126", "2040s")
+ssp1_2060s_cnrm_path <- file.path(nemo_path, "MLD", "CNRM_ssp126", "2060s")
+ssp3_2040s_cnrm_path <- file.path(nemo_path, "MLD", "CNRM_ssp370", "2040s")
+ssp3_2060s_cnrm_path <- file.path(nemo_path, "MLD", "CNRM_ssp370", "2060s")
+
+ssp1_2040s_gfdl_path <- file.path(nemo_path, "MLD", "GFDL_ssp126", "2040s")
+ssp1_2060s_gfdl_path <- file.path(nemo_path, "MLD", "GFDL_ssp126", "2060s")
+ssp3_2040s_gfdl_path <- file.path(nemo_path, "MLD", "GFDL_ssp370", "2040s")
+ssp3_2060s_gfdl_path <- file.path(nemo_path, "MLD", "GFDL_ssp370", "2060s")
+```
+
+#### Function to read NetCDF files por year and create a raster object per month and year. Interpolates the coastal study area with NAs using FAO_Atlantic raster and the focal function
+```{r message=FALSE, warning=FALSE, include=FALSE}
+process_mld_files <- function(file, model_name, which_months = c(1:12)) {
+  months_vec <- c("jan", "feb", "mar", "apr", "may", "jun", 
+                  "jul", "aug", "sep", "oct", "nov", "dec")
+  
+  print(paste0("Opening file ", file))
+  nc_data <- nc_open(file)
+  
+  time_values <- ncvar_get(nc_data, "time")
+  time_dates <- as.POSIXct(time_values, origin = "1900-01-01", tz = "UTC")
+  time_years <- as.numeric(format(time_dates, "%Y"))
+  
+  lat <- t(ncvar_get(nc_data, "nav_lat"))
+  lon <- t(ncvar_get(nc_data, "nav_lon"))
+  
+  mld <- ncvar_get(nc_data, "mldr10_1")  
+  mld <- aperm(mld, c(2, 1, 3))    
+  mld <- mld[seq(dim(mld)[1], 1), , ] 
+  
+  for (t in which_months) {
+    month_index <- t
+    year_index <- time_years[t]
+    print(paste("Processing month:", month_index, "of year:", year_index))
+    
+    mld_layer <- mld[,,t]
+    mld_raster <- raster(mld_layer)
+    extent(mld_raster) <- c(min(lon), max(lon), min(lat), max(lat))
+    crs(mld_raster) <- raster::crs(FAO_Atl_raster)
+    
+    mld_raster_filled <- focal(mld_raster, w = matrix(1, 3, 5), fun = mean, na.rm = TRUE)
+    mld_raster_resampled <- raster::resample(mld_raster_filled, FAO_Atl_raster, method = "bilinear")
+    mld_raster_mask <- mask(mld_raster_resampled, FAO_Atl_raster)
+    
+    mld_raster_mask <- setValues(mld_raster_mask, getValues(mld_raster_mask))
+    save_path <- file.path(file.path(nemo_path, "Outputs"), "MLD_interpolated", model_name, months_vec[t], year_index)
+    dir.create(save_path, recursive = TRUE, showWarnings = TRUE)
+    save(mld_raster_mask, file = file.path(save_path, "mld_raster.RData"))
+  }
+  
+  nc_close(nc_data)
+  print("Closing file")
+  Sys.sleep(2)
+}
+
+```
+
+```{r message=FALSE, warning=FALSE, echo = FALSE, include=FALSE}
+#Aplying the process_mld_files function to hindcast (1990-2018). Warning: it takes around 1 hour to process all the years. 
+files <- list.files(hindcast_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_mld_files(file = file_name, model_name = "Hindcast") 
+}
+
+#Aplying the process_mld_files function to CNRM hist (1985-2014). Warning: it takes around 1 hours to process all the years.
+files <- list.files(cnrm_hist_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_mld_files(file = file_name, model_name = "CNRM_hist") 
+}
+
+#Aplying the process_mld_files function to GFDL hist (1985-2014). Warning: it takes around 1 hours to process all the years. 
+files <- list.files(gfdl_hist_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){ 
+  process_mld_files(file = file_name, model_name = "GFDL_hist")
+}
+
+#Aplying the process_mld_files function to the SSP1-2.6 CNRM future period 2040s (2040-2049). Warning: it takes around 1 hours to process all the years.
+files <- list.files(ssp1_2040s_cnrm_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+   process_mld_files(file = file_name, model_name = "SSP1_2040s_CNRM") 
+}
+
+#Aplying the process_mld_files function to SSP1-2.6 CNRM future period 2060s (2060-2069). Warning: it takes around 1 hours to process all the years.
+files <- list.files(ssp1_2060s_cnrm_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+   process_mld_files(file = file_name, model_name = "SSP1_2060s_CNRM") 
+}
+ 
+#Aplying the process_mld_files function to the SSP3-7.0 CNRM future period 2040s (2040-2049). Warning: it takes around 1 hours to process all the years.
+files <- list.files(ssp3_2040s_cnrm_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+    process_mld_files(file = file_name, model_name = "SSP3_2040s_CNRM") 
+}
+ 
+#Aplying the process_mld_files function to the SSP3-7.0 CNRM future period 2060s (2060-2069). Warning: it takes around 1 hours to process all the years.
+files <- list.files(ssp3_2060s_cnrm_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+    process_mld_files(file = file_name, model_name = "SSP3_2060s_CNRM") 
+}
+ 
+#GFDL:
+#Aplying the process_mld_files function to the SSP1-2.6 GFDL future period 2040s (2040-2049). Warning: it takes around 1 hours to process all the years.
+files <- list.files(ssp1_2040s_gfdl_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+   process_mld_files(file = file_name, model_name = "SSP1_2040s_GFDL") 
+}
+ 
+#Aplying the process_mld_files function to SSP1-2.6 GFDL future period 2060s (2060-2069). Warning: it takes around 1 hours to process all the years.
+files <- list.files(ssp1_2060s_gfdl_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+    process_mld_files(file = file_name, model_name = "SSP1_2060s_GFDL") 
+}
+ 
+#Aplying the process_mld_files function to the SSP3-7.0 GFDL future period 2040s (2040-2049). Warning: it takes around 1 hours to process all the years.
+files <- list.files(ssp3_2040s_gfdl_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+   process_mld_files(file = file_name, model_name = "SSP3_2040s_GFDL")
+}
+ 
+#Aplying the process_mld_files function to the SSP3-7.0 GFDL future period 2060s (2060-2069). Warning: it takes around 1 hours to process all the years. 
+files <- list.files(ssp3_2060s_gfdl_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+   process_mld_files(file = file_name, model_name = "SSP3_2060s_GFDL") 
+}
+```
+
+#### Function to process the monthly mean considering all the period (historical and hindcast: 1990-2014; futures: 2040-2049 and 2060-2069) and save the rasters
+```{r}
+stack_and_save_mld <- function(var_path, i_month, model_name, 
+                               var_folder_output = "MLD_interpolated", years = c(1990:2014)) {
+  read_path <- file.path(var_path, i_month)
+  output_path <- here("data", "derived_data", "outputs_for_modelling", 
+                      "variables", "NEMO-ERSEM", var_folder_output, model_name)
+  dir.create(output_path, recursive = TRUE, showWarnings = FALSE)
+  month_raster <- list()
+  
+  for (i_year in years) {
+    load(file = file.path(read_path, i_year, "mld_raster.RData"))
+    month_raster[[length(month_raster) + 1]] <- mld_raster_mask
+  }
+  
+  month_stack <- stack(month_raster)
+  month_mean <- calc(month_stack, mean, na.rm = TRUE)
+  
+  save(month_mean, file = file.path(read_path, "mean_mld_raster.RData"))
+  
+  save(month_mean, file = file.path(output_path, paste0(i_month, "_mean_mld_raster.RData")))
+  
+  writeRaster(month_mean, 
+              filename = file.path(read_path, "mean_mld_raster.tif"), 
+              format = "GTiff", 
+              overwrite = TRUE)
+  
+  writeRaster(month_mean, 
+              filename = file.path(output_path, paste0(i_month, "_mean_mld_raster.tif")), 
+              format = "GTiff", 
+              overwrite = TRUE)
+}
+
+```
+
+```{r}
+months_vector <- c("jan", "feb", "mar", "apr", "may", "jun", 
+                   "jul", "aug", "sep", "oct", "nov", "dec")
+
+for (model_name in names(model_years)) {
+  for (i_month in months_vector) {
+    stack_and_save_mld(var_path = file.path(nemo_path, "Outputs", "MLD_interpolated", model_name),
+                       i_month = i_month, model_name = model_name,
+                       var_folder_output = "MLD_interpolated", years = model_years[[model_name]])
+  }
+}
+```
+
+##### Function to calculate the final mean using the monthly mean from each depth category
+```{r}
+# Function to calculate the annual mean using the monthly means for the MLD variable
+annual_mean_from_monthly_mld <- function(var_path, model_name, 
+                                         var_folder_output = "MLD_interpolated") {
+  
+  months <- c("jan", "feb", "mar", "apr", "may", "jun", 
+              "jul", "aug", "sep", "oct", "nov", "dec")
+  
+  monthly_means <- list()
+  
+  for (m in months) {
+    file_path <- file.path(var_path, m, "mean_mld_raster.RData")
+    
+    if (file.exists(file_path)) {
+      load(file_path)
+      monthly_means[[length(monthly_means) + 1]] <- month_mean
+    }
+  }
+  
+  if (length(monthly_means) == 12) {
+    annual_mean <- calc(stack(monthly_means), mean, na.rm = TRUE)
+    
+    # Path to save in the external HD
+    path_hd <- var_path
+    
+    # Path to save in the project folder (notebook SSD)
+    path_ssd <- here("data", "derived_data", "outputs_for_modelling", 
+                     "variables", "NEMO-ERSEM", var_folder_output, model_name)
+    dir.create(path_ssd, recursive = TRUE, showWarnings = FALSE)
+    
+    # Saving RData
+    save(annual_mean, file = file.path(path_hd, "annual_mean_mld_raster.RData"))
+    save(annual_mean, file = file.path(path_ssd, "annual_mean_mld_raster.RData"))
+    
+    # Saving Raster
+    writeRaster(annual_mean, file.path(path_hd, "annual_mean_mld_raster.tif"),
+                format = "GTiff", overwrite = TRUE)
+    writeRaster(annual_mean, file.path(path_ssd, "annual_mean_mld_raster.tif"),
+                format = "GTiff", overwrite = TRUE)
+  }
+}
+
+```
+
+```{r}
+for (model_name in names(model_years)) {
+  annual_mean_from_monthly_mld(
+    var_path = file.path(nemo_path, "Outputs", "MLD_interpolated", model_name),
+    model_name = model_name, var_folder_output = "MLD_interpolated")
+}
+```
+
+## 4D variables
+
+### 4. Temperature (Conservative, ºC)
+
+From NEMO-ERSEM outputs.
+
+
+#### Define paths to Temperature data
+```{r, include=FALSE}
+# Define paths to data on external drive
+## Historical periods
+cnrm_hist_path <- file.path(nemo_path, "Temperature", "CNRM_hist")
+gfdl_hist_path <- file.path(nemo_path, "Temperature", "GFDL_hist")
+
+## Hindcast period
+hindcast_path <- file.path(nemo_path, "Hindcast", "Temperature")
+
+## Future periods
+ssp1_2040s_cnrm_path <- file.path(nemo_path, "Temperature", "CNRM_ssp126", "2040s")
+ssp1_2060s_cnrm_path <- file.path(nemo_path, "Temperature", "CNRM_ssp126", "2060s")
+ssp3_2040s_cnrm_path <- file.path(nemo_path, "Temperature", "CNRM_ssp370", "2040s")
+ssp3_2060s_cnrm_path <- file.path(nemo_path, "Temperature", "CNRM_ssp370", "2060s")
+
+ssp1_2040s_gfdl_path <- file.path(nemo_path, "Temperature", "GFDL_ssp126", "2040s")
+ssp1_2060s_gfdl_path <- file.path(nemo_path, "Temperature", "GFDL_ssp126", "2060s")
+ssp3_2040s_gfdl_path <- file.path(nemo_path, "Temperature", "GFDL_ssp370", "2040s")
+ssp3_2060s_gfdl_path <- file.path(nemo_path, "Temperature", "GFDL_ssp370", "2060s")
+```
+
+#### Function to read NetCDF files por year, calculate the mean for depth categories and create a raster object per month, year and depth category. Interpolates the coastal study area with NAs using FAO_Atlantic raster and the focal function
+
+```{r message=FALSE, warning=FALSE, include=FALSE}
+process_temp_files <- function(file, model_name, which_months = c(1:12)) {
+  depth_categories <- list(
+    "0.5m" = c(0.5),
+    "0.5-50m" = c(0.5, 50),
+    "0.5-100m" = c(0.5, 100),
+    "0.5-200m" = c(0.5, 200),
+    "0.5-500m" = c(0.5, 500))
+  months_vec <- c("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+  
+  print(paste0("Openning file ", file))
+  nc_data <- nc_open(file)
+  time_values <- ncvar_get(nc_data, "time")
+  time_dates <- as.POSIXct(time_values, origin = "1900-01-01", tz = "UTC")
+  time_years <- as.numeric(format(time_dates, "%Y"))
+  
+  lat <- t(ncvar_get(nc_data, "nav_lat"))
+  lon <- t(ncvar_get(nc_data, "nav_lon"))
+  depth <- ncvar_get(nc_data, "depth")
+  depth_weight <- c(0.5, diff(depth))
+  
+  valid_depths <- which(depth >= 0.5 & depth <= 500)
+  valid_weight <- depth_weight[valid_depths]
+
+  thetao <- ncvar_get(nc_data, "thetao_con", start = c(1, 1, valid_depths[1], 1), count = c(-1, -1, length(valid_depths), -1))
+  
+  #Have to transpose thetao and correct lat (flip)
+  thetao <- aperm(thetao, c(2,1,3,4))
+  thetao <- thetao[seq(dim(thetao)[1],1),,,]
+  # yflip_raster <- raster(thetao_yflip[,,1,1])
+  # plot(yflip_raster)
+  
+  for (t in which_months) {
+    month_index <- t
+    year_index <- time_years[t]
+    print(paste("Processing month:", month_index, "of year:", year_index))
+    
+    layer_means <- sapply(depth_categories, function(d_range) {
+    print(paste("  Processing depth range:", paste(d_range, collapse = "-"), "m"))
+      idx <- which(depth >= d_range[1] & depth <= d_range[length(d_range)])
+      apply(thetao[,,idx,t], c(1,2), weighted.mean, valid_weight[idx], na.rm = T)
+    }, simplify = FALSE)
+    
+    for (cat in names(layer_means)) {
+      temp_raster <- raster(layer_means[[cat]])
+      extent(temp_raster) <- c(min(lon), max(lon), min(lat), max(lat))
+      crs(temp_raster) <- raster::crs(FAO_Atl_raster)
+      #plot(temp_raster)
+      
+      temp_raster_filled <- focal(temp_raster, w = matrix(1, 3, 5), fun = mean, na.rm = TRUE)
+      temp_raster_resampled <- raster::resample(temp_raster_filled, FAO_Atl_raster, method = "bilinear")
+      temp_raster_mask <- mask(temp_raster_resampled, FAO_Atl_raster)
+      #plot(temp_raster_mask)
+      
+      temp_raster_mask <- setValues(temp_raster_mask, getValues(temp_raster_mask))
+      save_path <- file.path(file.path(nemo_path, "Outputs"), "TEMP_interpolated", model_name, cat, months_vec[t], year_index)
+      dir.create(save_path, recursive = T, showWarnings = T)
+      save(temp_raster_mask, file = file.path(save_path, "temperature_raster.RData"))
+    }
+  }
+  nc_close(nc_data)
+  print(paste0("Closing file"))
+  Sys.sleep(2)
+}
+```
+
+```{r message=FALSE, warning=FALSE, echo = FALSE, include=FALSE}
+#Aplying the process_temp_files function to hindcast (1990-2018). Warning: it takes around 7-9 hours to process all the years and depths categories. 
+files <- list.files(hindcast_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+ process_temp_files(file = file_name, model_name = "Hindcast")
+}
+
+#Aplying the process_temp_files function to CNRM hist (1985-2014). Warning: it takes around 7-9 hours to process all the years and depths categories. 
+files <- list.files(cnrm_hist_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+ process_temp_files(file = file_name, model_name = "CNRM_hist")
+}
+
+#Aplying the function to GFDL hist (1985-2014). Warning: it takes around 7-9 hours to process all the years and depths categories.
+files <- list.files(gfdl_hist_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+ process_temp_files(file = file_name, model_name = "GFDL_hist")
+}
+
+#Aplying the process_temp_files function to the SSP1-2.6 CNRM future period 2040s (2040-2049). Warning: it takes around 3 hours to process all the years and depths categories.
+files <- list.files(ssp1_2040s_cnrm_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+ process_temp_files(file = file_name, model_name = "SSP1_2040s_CNRM")
+}
+
+#Aplying the process_temp_files function to SSP1-2.6 CNRM future period 2060s (2060-2069). Warning: it takes around 3 hours to process all the years and depths categories.
+files <- list.files(ssp1_2060s_cnrm_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+ process_temp_files(file = file_name, model_name = "SSP1_2060s_CNRM")
+}
+
+# #Aplying the process_temp_files function to the SSP3-7.0 CNRM future period 2040s (2040-2049). Warning: it takes around 3 hours to process all the years and depths categories.
+files <- list.files(ssp3_2040s_cnrm_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_temp_files(file = file_name, model_name = "SSP3_2040s_CNRM")
+}
+
+#Aplying the process_temp_files function to the SSP3-7.0 CNRM future period 2060s (2060-2069). Warning: it takes around 3 hours to process all the years and depths categories.
+files <- list.files(ssp3_2060s_cnrm_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_temp_files(file = file_name, model_name = "SSP3_2060s_CNRM")
+}
+
+#GFDL:
+#Aplying the process_temp_files function to the SSP1-2.6 GFDL future period 2040s (2040-2049). Warning: it takes around 3 hours to process all the years and depths categories.
+files <- list.files(ssp1_2040s_gfdl_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_temp_files(file = file_name, model_name = "SSP1_2040s_GFDL")
+}
+
+#Aplying the process_temp_files function to SSP1-2.6 GFDL future period 2060s (2060-2069). Warning: it takes around 3 hours to process all the years and depths categories.
+files <- list.files(ssp1_2060s_gfdl_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_temp_files(file = file_name, model_name = "SSP1_2060s_GFDL")
+}
+
+#Aplying the process_temp_files function to the SSP3-7.0 GFDL future period 2040s (2040-2049). Warning: it takes around 3 hours to process all the years and depths categories.
+files <- list.files(ssp3_2040s_gfdl_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_temp_files(file = file_name, model_name = "SSP3_2040s_GFDL") 
+}
+
+#Aplying the process_temp_files function to the SSP3-7.0 GFDL future period 2060s (2060-2069). Warning: it takes around 3 hours to process all the years and depths categories.
+files <- list.files(ssp3_2060s_gfdl_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_temp_files(file = file_name, model_name = "SSP3_2060s_GFDL") 
+}
+```
+
+##### Function to process the monthly mean per depth category considering all the period (historical and hindcast: 1990-2014; futures: 2040-2049 and 2060-2069) and save the rasters
+```{r}
+stack_and_save <- function(var_path, i_depth, i_month, model_name, 
+                           var_folder_output = "TEMP_interpolated", years = c(1990:2014)) {
+  read_path <- file.path(var_path, i_depth, i_month)
+  output_path <- here("data", "derived_data", "outputs_for_modelling", 
+                      "variables", "NEMO-ERSEM", var_folder_output, model_name, i_depth)
+  dir.create(output_path, recursive = T, showWarnings = T)
+  month_raster <- list()
+  
+  for(i_year in years){
+    load(file = file.path(read_path, i_year, "temperature_raster.RData"))
+    month_raster[[length(month_raster) + 1]] <- temp_raster_mask
+  }
+  
+  month_stack <- stack(month_raster)
+  month_mean <- calc(month_stack, mean, na.rm = T)
+  
+  #save RData to external HD
+  save(month_mean, file = file.path(read_path, 
+                                    "mean_temperature_raster.RData"))
+  #save RData to the project folder (notebook SSD)
+  save(month_mean, file = file.path(output_path, 
+                                    paste0(i_month, "_mean_temperature_raster.RData")))
+  #save Raster to external HD
+  writeRaster(month_mean, 
+              filename = file.path(read_path, 
+                                   "mean_temperature_raster.tif"), 
+              format = "GTiff", 
+              overwrite = T)
+  
+  #save Raster to the project folder (notebook SSD)
+  writeRaster(month_mean, 
+              filename = file.path(output_path, 
+                                   paste0(i_month, "_mean_temperature_raster.tif")), 
+              format = "GTiff", 
+              overwrite = T)
+}
+```
+
+```{r warning=FALSE, include=FALSE}
+#Warning: to run the stack_and_save function you need to had processed the files per year with the process_temp_files function.
+
+#Aplying the stack_and_save function 
+depths_vector = c("0.5m", "0.5-50m", "0.5-100m", "0.5-200m", "0.5-500m")
+months_vector = c("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+
+for (model_name in names(model_years)) {
+  for (i_depth in depths_vector) {
+    for (i_month in months_vector) {
+      stack_and_save(var_path = file.path(nemo_path, "Outputs", "TEMP_interpolated", model_name),
+                     i_depth = i_depth, i_month = i_month, model_name = model_name,
+                     var_folder_output = "TEMP_interpolated", years = model_years[[model_name]])
+    }
+  }
+}
+```
+
+##### Function to calculate the final mean using the monthly mean from each depth category
+```{r}
+#Warning: to run this function you need to had processed the files per year with the process_temp_files function and the monthly means with the stack_and_save.
+
+annual_mean_from_monthly <- function(var_path, i_depth, model_name, 
+                                     var_folder_output = "TEMP_interpolated") {
+  
+  months <- c("jan", "feb", "mar", "apr", "may", "jun", 
+              "jul", "aug", "sep", "oct", "nov", "dec")
+  
+  monthly_means <- list()
+  
+  for (m in months) {
+    file_path <- file.path(var_path, i_depth, m, "mean_temperature_raster.RData")
+    
+    if (file.exists(file_path)) {
+      load(file_path) 
+      monthly_means[[length(monthly_means) + 1]] <- month_mean
+    }
+  }
+  
+  if (length(monthly_means) == 12) {
+    annual_mean <- calc(stack(monthly_means), mean, na.rm = TRUE)
+    
+    # Path to save in the external HD
+    path_hd <- file.path(var_path, i_depth)
+    
+    # Path to salve in the project folder (SSD laptop)
+    path_ssd <- here("data", "derived_data", "outputs_for_modelling", 
+                     "variables", "NEMO-ERSEM", var_folder_output, model_name, i_depth)
+    dir.create(path_ssd, recursive = TRUE, showWarnings = FALSE)
+    
+    # Saving RData
+    save(annual_mean, file = file.path(path_hd, "annual_mean_temperature_raster.RData"))
+    save(annual_mean, file = file.path(path_ssd, "annual_mean_temperature_raster.RData"))
+    
+    # Saving Raster
+    writeRaster(annual_mean, file.path(path_hd, "annual_mean_temperature_raster.tif"),
+                format = "GTiff", overwrite = TRUE)
+    writeRaster(annual_mean, file.path(path_ssd, "annual_mean_temperature_raster.tif"),
+                format = "GTiff", overwrite = TRUE)
+  }
+}
+```
+
+```{r message = FALSE, include=FALSE}
+depths_vector <- c("0.5m", "0.5-50m", "0.5-100m", "0.5-200m", "0.5-500m")
+
+for (model_name in names(model_years)) {
+  for (i_depth in depths_vector) {
+    annual_mean_from_monthly(
+      var_path = file.path(nemo_path, "Outputs", "TEMP_interpolated", model_name),
+      i_depth = i_depth, model_name = model_name,
+      var_folder_output = "TEMP_interpolated")
+  }
+}
+
+```
+
+##### Calculate the mean of annual max and min temperature rasters per depth category
+```{r}
+annual_extremes_from_monthly <- function(var_path, i_depth, model_name,
+                                         var_folder_output = "TEMP_interpolated",
+                                         years = c(1990:2014)) {
+  
+  months <- c("jan", "feb", "mar", "apr", "may", "jun", 
+              "jul", "aug", "sep", "oct", "nov", "dec")
+  
+  annual_max_rasters <- list()
+  annual_min_rasters <- list()
+  
+  for (i_year in years) {
+    
+    monthly_stack <- stack()
+    
+    for (i_month in months) {
+      raster_path <- file.path(var_path, i_depth, i_month, i_year, "temperature_raster.RData")
+      load(raster_path) # loads temp_raster_mask
+      monthly_stack <- stack(monthly_stack, temp_raster_mask)
+    }
+    
+    max_raster <- calc(monthly_stack, max, na.rm = TRUE)
+    min_raster <- calc(monthly_stack, min, na.rm = TRUE)
+    
+    annual_max_rasters[[length(annual_max_rasters) + 1]] <- max_raster
+    annual_min_rasters[[length(annual_min_rasters) + 1]] <- min_raster
+  }
+  
+  mean_max_raster <- calc(stack(annual_max_rasters), mean, na.rm = TRUE)
+  mean_min_raster <- calc(stack(annual_min_rasters), mean, na.rm = TRUE)
+  
+  # Path to save in the project folder (SSD laptop)
+  path_ssd <- here("data", "derived_data", "outputs_for_modelling", 
+                   "variables", "NEMO-ERSEM", var_folder_output, model_name, i_depth)
+  dir.create(path_ssd, recursive = TRUE, showWarnings = FALSE)
+  
+  # Save RData
+  save(mean_max_raster, file = file.path(path_ssd, "mean_annual_max_temperature_raster.RData"))
+  save(mean_min_raster, file = file.path(path_ssd, "mean_annual_min_temperature_raster.RData"))
+  
+  # Save GeoTIFFs
+  writeRaster(mean_max_raster,
+              filename = file.path(path_ssd, "mean_annual_max_temperature_raster.tif"),
+              format = "GTiff", overwrite = TRUE)
+  
+  writeRaster(mean_min_raster,
+              filename = file.path(path_ssd, "mean_annual_min_temperature_raster.tif"),
+              format = "GTiff", overwrite = TRUE)
+}
+```
+
+```{r warning=F, message=FALSE, include=FALSE}
+depths_vector <- c("0.5m", "0.5-50m", "0.5-100m", "0.5-200m", "0.5-500m")
+
+for (model_name in names(model_years)) {
+  for (i_depth in depths_vector) {
+    annual_extremes_from_monthly(
+      var_path = file.path(nemo_path, "Outputs", "TEMP_interpolated", model_name),
+      i_depth = i_depth, model_name = model_name,
+      var_folder_output = "TEMP_interpolated", years = model_years[[model_name]])
+  }
+}
+```
+
+### 5. Salinity (Absolute, g/kg)
+
+From NEMO-ERSEM outputs.
+
+
+#### Define paths to Salinity data
+```{r}
+# Define paths to data on external drive
+## Historical periods
+cnrm_hist_path <- file.path(nemo_path, "Salinity", "CNRM_hist")
+gfdl_hist_path <- file.path(nemo_path, "Salinity", "GFDL_hist")
+
+## Hindcast period
+hindcast_path <- file.path(nemo_path, "Hindcast", "Salinity")
+
+## Future periods
+ssp1_2040s_cnrm_path <- file.path(nemo_path, "Salinity", "CNRM_ssp126", "2040s")
+ssp1_2060s_cnrm_path <- file.path(nemo_path, "Salinity", "CNRM_ssp126", "2060s")
+ssp3_2040s_cnrm_path <- file.path(nemo_path, "Salinity", "CNRM_ssp370", "2040s")
+ssp3_2060s_cnrm_path <- file.path(nemo_path, "Salinity", "CNRM_ssp370", "2060s")
+
+ssp1_2040s_gfdl_path <- file.path(nemo_path, "Salinity", "GFDL_ssp126", "2040s")
+ssp1_2060s_gfdl_path <- file.path(nemo_path, "Salinity", "GFDL_ssp126", "2060s")
+ssp3_2040s_gfdl_path <- file.path(nemo_path, "Salinity", "GFDL_ssp370", "2040s")
+ssp3_2060s_gfdl_path <- file.path(nemo_path, "Salinity", "GFDL_ssp370", "2060s")
+```
+
+#### Function to read NetCDF files por year, calculate the mean for depth categories and create a raster object per month, year and depth category. Interpolates the coastal study area with NAs using FAO_Atlantic raster and the focal function
+
+```{r message=FALSE, warning=FALSE, include=FALSE}
+process_sal_files <- function(file, model_name, which_months = c(1:12)) {
+  depth_categories <- list(
+    "0.5m" = c(0.5),
+    "0.5-50m" = c(0.5, 50),
+    "0.5-100m" = c(0.5, 100),
+    "0.5-200m" = c(0.5, 200),
+    "0.5-500m" = c(0.5, 500))
+  months_vec <- c("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+  
+  print(paste0("Openning file ", file))
+  nc_data <- nc_open(file)
+  time_values <- ncvar_get(nc_data, "time")
+  time_dates <- as.POSIXct(time_values, origin = "1900-01-01", tz = "UTC")
+  time_years <- as.numeric(format(time_dates, "%Y"))
+  
+  lat <- t(ncvar_get(nc_data, "nav_lat"))
+  lon <- t(ncvar_get(nc_data, "nav_lon"))
+  depth <- ncvar_get(nc_data, "depth")
+  depth_weight <- c(0.5, diff(depth))
+  
+  valid_depths <- which(depth >= 0.5 & depth <= 500)
+  valid_weight <- depth_weight[valid_depths]
+
+  so_abs <- ncvar_get(nc_data, "so_abs", start = c(1, 1, valid_depths[1], 1), count = c(-1, -1, length(valid_depths), -1))
+  
+  #Have to transpose so_abs and correct lat (flip)
+  so_abs <- aperm(so_abs, c(2,1,3,4))
+  so_abs <- so_abs[seq(dim(so_abs)[1],1),,,]
+  # yflip_raster <- raster(so_abs_yflip[,,1,1])
+  # plot(yflip_raster)
+  
+  for (t in which_months) {
+    month_index <- t
+    year_index <- time_years[t]
+    print(paste("Processing month:", month_index, "of year:", year_index))
+    
+    layer_means <- sapply(depth_categories, function(d_range) {
+      print(paste("  Processing depth range:", paste(d_range, collapse = "-"), "m"))
+      idx <- which(depth >= d_range[1] & depth <= d_range[length(d_range)])
+      apply(so_abs[,,idx,t], c(1,2), weighted.mean, valid_weight[idx], na.rm = T)
+    }, simplify = FALSE)
+    
+    for (cat in names(layer_means)) {
+      sal_raster <- raster(layer_means[[cat]])
+      extent(sal_raster) <- c(min(lon), max(lon), min(lat), max(lat))
+      crs(sal_raster) <- raster::crs(FAO_Atl_raster)
+      #plot(sal_raster)
+      
+      sal_raster_filled <- focal(sal_raster, w = matrix(1, 3, 5), fun = mean, na.rm = TRUE)
+      sal_raster_resampled <- raster::resample(sal_raster_filled, FAO_Atl_raster, method = "bilinear")
+      sal_raster_mask <- mask(sal_raster_resampled, FAO_Atl_raster)
+      #plot(sal_raster_mask)
+      
+      sal_raster_mask <- setValues(sal_raster_mask, getValues(sal_raster_mask))
+      save_path <- file.path(file.path(nemo_path, "Outputs"), "SAL_interpolated", model_name, cat, months_vec[t], year_index)
+      dir.create(save_path, recursive = T, showWarnings = F)
+      save(sal_raster_mask, file = file.path(save_path, "salinity_raster.RData"))
+    }
+  }
+  nc_close(nc_data)
+  print(paste0("Closing file"))
+  Sys.sleep(2)
+}
+```
+
+```{r message=FALSE, warning=FALSE, include = FALSE}
+#Aplying the process_temp_files function to hindcast (1990-2018). Warning: it takes around 7-9 hours to process all the years and depths categories.
+files <- list.files(hindcast_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_sal_files(file = file_name, model_name = "Hindcast")
+}
+
+#Aplying the process_sal_files function to CNRM hist (1985-2014). Warning: it takes around 7-9 hours to process all the years and depths categories.
+files_cnrm <- list.files(cnrm_hist_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files_cnrm){
+  process_sal_files(file = file_name, model_name = "CNRM_hist")
+}
+
+#Aplying the function to GFDL hist (1985-2014). Warning: it takes around 7-9 hours to process all the years and depths categories.
+files_gfdl <- list.files(gfdl_hist_path, pattern = ".*\\.nc$", full.names = TRUE)
+
+for(file_name in files_gfdl){
+  process_sal_files(file = file_name, model_name = "GFDL_hist")
+}
+
+#Aplying the process_sal_files function to the SSP1-2.6 CNRM future period 2040s (2040-2049). Warning: it takes around 3 hours to process all the years and depths categories.
+files <- list.files(ssp1_2040s_cnrm_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_sal_files(file = file_name, model_name = "SSP1_2040s_CNRM")
+}
+
+#Aplying the process_sal_files function to SSP1-2.6 CNRM future period 2060s (2060-2069). Warning: it takes around 3 hours to process all the years and depths categories.
+files <- list.files(ssp1_2060s_cnrm_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_sal_files(file = file_name, model_name = "SSP1_2060s_CNRM")
+}
+
+#Aplying the process_sal_files function to the SSP3-7.0 CNRM future period 2040s (2040-2049). Warning: it takes around 3 hours to process all the years and depths categories.
+files <- list.files(ssp3_2040s_cnrm_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_sal_files(file = file_name, model_name = "SSP3_2040s_CNRM")
+}
+
+#Aplying the process_sal_files function to the SSP3-7.0 CNRM future period 2060s (2060-2069). Warning: it takes around 3 hours to process all the years and depths categories. 
+files <- list.files(ssp3_2060s_cnrm_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_sal_files(file = file_name, model_name = "SSP3_2060s_CNRM")
+}
+
+#GFDL:
+#Aplying the process_sal_files function to the SSP1-2.6 GFDL future period 2040s (2040-2049). Warning: it takes around 3 hours to process all the years and depths categories.
+files <- list.files(ssp1_2040s_gfdl_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_sal_files(file = file_name, model_name = "SSP1_2040s_GFDL")
+}
+
+#Aplying the process_sal_files function to SSP1-2.6 GFDL future period 2060s (2060-2069). Warning: it takes around 3 hours to process all the years and depths categories.
+files <- list.files(ssp1_2060s_gfdl_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_sal_files(file = file_name, model_name = "SSP1_2060s_GFDL")
+}
+
+#Aplying the process_sal_files function to the SSP3-7.0 GFDL future period 2040s (2040-2049). Warning: it takes around 3 hours to process all the years and depths categories.
+files <- list.files(ssp3_2040s_gfdl_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_sal_files(file = file_name, model_name = "SSP3_2040s_GFDL")
+}
+
+#Aplying the process_sal_files function to the SSP3-7.0 GFDL future period 2060s (2060-2069). Warning: it takes around 3 hours to process all the years and depths categories. 
+files <- list.files(ssp3_2060s_gfdl_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_sal_files(file = file_name, model_name = "SSP3_2060s_GFDL") 
+}
+```
+
+##### Function to process the monthly mean per depth category considering all the period (historical and hindcast: 1990-2014; futures: 2040-2049 and 2060-2069) and save the rasters
+
+```{r}
+stack_and_save <- function(var_path, i_depth, i_month, model_name, 
+                           var_folder_output = "SAL_interpolated", years = c(1990:2014)) {
+  read_path <- file.path(var_path, i_depth, i_month)
+  output_path <- here("data", "derived_data", "outputs_for_modelling", 
+                      "variables", "NEMO-ERSEM", var_folder_output, model_name, i_depth)
+  dir.create(output_path, recursive = T, showWarnings = T)
+  month_raster <- list()
+  
+  for(i_year in years){
+    load(file = file.path(read_path, i_year, "salinity_raster.RData"))
+    month_raster[[length(month_raster) + 1]] <- sal_raster_mask
+  }
+  
+  month_stack <- stack(month_raster)
+  month_mean <- raster::calc(month_stack, mean, na.rm = T)
+  
+  #save RData to external HD
+  save(month_mean, file = file.path(read_path, 
+                                    "mean_salinity_raster.RData"))
+  #save RData to the project folder (notebook SSD)
+  save(month_mean, file = file.path(output_path, 
+                                    paste0(i_month, "_mean_salinity_raster.RData")))
+  #save Raster to external HD
+  writeRaster(month_mean, 
+              filename = file.path(read_path, 
+                                   "mean_salinity_raster.tif"), 
+              format = "GTiff", 
+              overwrite = T)
+  
+  #save Raster to the project folder (notebook SSD)
+  writeRaster(month_mean, 
+              filename = file.path(output_path, 
+                                   paste0(i_month, "_mean_salinity_raster.tif")), 
+              format = "GTiff", 
+              overwrite = T)
+}
+```
+
+```{r warning=FALSE, include=FALSE}
+#Warning: to run the stack_and_save function you need to had processed the files per year with the process_sal_files function.
+
+#Aplying the stack_and_save function 
+depths_vector = c("0.5m", "0.5-50m", "0.5-100m", "0.5-200m", "0.5-500m")
+months_vector = c("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+
+for (model_name in names(model_years)) {
+  for (i_depth in depths_vector) {
+    for (i_month in months_vector) {
+      stack_and_save(var_path = file.path(nemo_path, "Outputs", "SAL_interpolated", model_name),
+                     i_depth = i_depth, i_month = i_month, model_name = model_name,
+                     var_folder_output = "SAL_interpolated", years = model_years[[model_name]])
+    }
+  }
+}
+```
+
+##### Function to calculate the final mean using the monthly mean from each depth category
+```{r}
+#Warning: to run this function you need to had processed the files per year with the process_temp_files function and the monthly means with the stack_and_save.
+
+annual_mean_from_monthly <- function(var_path, i_depth, model_name, 
+                                     var_folder_output = "SAL_interpolated") {
+  
+  months <- c("jan", "feb", "mar", "apr", "may", "jun", 
+              "jul", "aug", "sep", "oct", "nov", "dec")
+  
+  monthly_means <- list()
+  
+  for (m in months) {
+    file_path <- file.path(var_path, i_depth, m, "mean_salinity_raster.RData")
+    
+    if (file.exists(file_path)) {
+      load(file_path) 
+      monthly_means[[length(monthly_means) + 1]] <- month_mean
+    }
+  }
+  
+  if (length(monthly_means) == 12) {
+    annual_mean <- calc(stack(monthly_means), mean, na.rm = TRUE)
+    
+    # Path to save in the external HD
+    path_hd <- file.path(var_path, i_depth)
+    
+    # Path to salve in the project folder (SSD laptop)
+    path_ssd <- here("data", "derived_data", "outputs_for_modelling", 
+                     "variables", "NEMO-ERSEM", var_folder_output, model_name, i_depth)
+    dir.create(path_ssd, recursive = TRUE, showWarnings = FALSE)
+    
+    # Saving RData
+    save(annual_mean, file = file.path(path_hd, "annual_mean_salinity_raster.RData"))
+    save(annual_mean, file = file.path(path_ssd, "annual_mean_salinity_raster.RData"))
+    
+    # Saving Raster
+    writeRaster(annual_mean, file.path(path_hd, "annual_mean_salinity_raster.tif"),
+                format = "GTiff", overwrite = TRUE)
+    writeRaster(annual_mean, file.path(path_ssd, "annual_mean_salinity_raster.tif"),
+                format = "GTiff", overwrite = TRUE)
+  }
+}
+```
+
+```{r message = FALSE, include=FALSE}
+depths_vector <- c("0.5m", "0.5-50m", "0.5-100m", "0.5-200m", "0.5-500m")
+
+for (model_name in names(model_years)) {
+  for (i_depth in depths_vector) {
+    annual_mean_from_monthly(
+      var_path = file.path(nemo_path, "Outputs", "SAL_interpolated", model_name),
+      i_depth = i_depth, model_name = model_name,
+      var_folder_output = "SAL_interpolated")
+  }
+}
+
+```
+
+### 6. Chlorophyll-a (total, mg/m3)
+
+From NEMO-ERSEM outputs.
+
+
+#### Define paths to Chlorophyll data
+```{r}
+# Define paths to data on external drive
+## Historical periods
+cnrm_hist_path <- file.path(nemo_path, "Chlorophyll", "CNRM_hist")
+gfdl_hist_path <- file.path(nemo_path, "Chlorophyll", "GFDL_hist")
+
+## Hindcast period
+hindcast_path <- file.path(nemo_path, "Hindcast", "Chlorophyll")
+
+## Future periods
+ssp1_2040s_cnrm_path <- file.path(nemo_path, "Chlorophyll", "CNRM_ssp126", "2040s")
+ssp1_2060s_cnrm_path <- file.path(nemo_path, "Chlorophyll", "CNRM_ssp126", "2060s")
+ssp3_2040s_cnrm_path <- file.path(nemo_path, "Chlorophyll", "CNRM_ssp370", "2040s")
+ssp3_2060s_cnrm_path <- file.path(nemo_path, "Chlorophyll", "CNRM_ssp370", "2060s")
+
+ssp1_2040s_gfdl_path <- file.path(nemo_path, "Chlorophyll", "GFDL_ssp126", "2040s")
+ssp1_2060s_gfdl_path <- file.path(nemo_path, "Chlorophyll", "GFDL_ssp126", "2060s")
+ssp3_2040s_gfdl_path <- file.path(nemo_path, "Chlorophyll", "GFDL_ssp370", "2040s")
+ssp3_2060s_gfdl_path <- file.path(nemo_path, "Chlorophyll", "GFDL_ssp370", "2060s")
+```
+
+#### Function to read NetCDF files por year, calculate the mean for depth categories and create a raster object per month, year and depth category. Interpolates the coastal study area with NAs using FAO_Atlantic raster and the focal function
+
+```{r message=FALSE, warning=FALSE, include=FALSE}
+
+process_chl_files <- function(file, model_name, which_months = c(1:12)) {
+  depth_categories <- list(
+    "0.5m" = c(0.5),
+    "0.5-200m" = c(0.5, 200))
+  months_vec <- c("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+  
+  print(paste0("Openning file ", file))
+  nc_data <- nc_open(file)
+  time_values <- ncvar_get(nc_data, "time")
+  time_dates <- as.POSIXct(time_values, origin = "1900-01-01", tz = "UTC")
+  time_years <- as.numeric(format(time_dates, "%Y"))
+  
+  lat <- t(ncvar_get(nc_data, "nav_lat"))
+  lon <- t(ncvar_get(nc_data, "nav_lon"))
+  depth <- ncvar_get(nc_data, "depth")
+  depth_weight <- c(0.5, diff(depth))
+  
+  valid_depths <- which(depth >= 0.5 & depth <= 200)
+  valid_weight <- depth_weight[valid_depths]
+
+  chl_data <- ncvar_get(nc_data, "Ptot_Chl_result", start = c(1, 1, valid_depths[1], 1), count = c(-1, -1, length(valid_depths), -1))
+  
+  #Have to transpose chl_data and correct lat (flip)
+  chl_data <- aperm(chl_data, c(2,1,3,4))
+  chl_data <- chl_data[seq(dim(chl_data)[1],1),,,]
+  
+  for (t in which_months) {
+    month_index <- t
+    year_index <- time_years[t]
+    print(paste("Processing month:", month_index, "of year:", year_index))
+    
+    layer_means <- sapply(depth_categories, function(d_range) {
+      print(paste("  Processing depth range:", paste(d_range, collapse = "-"), "m"))
+      idx <- which(depth >= d_range[1] & depth <= d_range[length(d_range)])
+      apply(chl_data[,,idx,t], c(1,2), function(x) sum(x * valid_weight[idx], na.rm = T))
+    }, simplify = FALSE)
+    
+    for (cat in names(layer_means)) {
+      chl_raster <- raster(layer_means[[cat]])
+      extent(chl_raster) <- c(min(lon), max(lon), min(lat), max(lat))
+      crs(chl_raster) <- raster::crs(FAO_Atl_raster)
+      #plot(chl_raster)
+      
+      chl_raster_filled <- focal(chl_raster, w = matrix(1, 3, 5), fun = mean, na.rm = TRUE)
+      chl_raster_resampled <- raster::resample(chl_raster_filled, FAO_Atl_raster, method = "bilinear")
+      chl_raster_mask <- mask(chl_raster_resampled, FAO_Atl_raster)
+      
+      save_path <- file.path(file.path(nemo_path, "Outputs"), "CHL_interpolated", model_name, cat, months_vec[t], year_index)
+      dir.create(save_path, recursive = T, showWarnings = T)
+      save(chl_raster_mask, file = file.path(save_path, "chlorophyll_raster.RData"))
+    }
+  }
+  nc_close(nc_data)
+  print(paste0("Closing file"))
+  Sys.sleep(2)
+}
+```
+
+```{r message=FALSE, warning=FALSE, include=FALSE}
+#Aplying the process_temp_files function to hindcast (1990-2018). Warning: it takes around 5 hours to process all the years and depths categories. 
+files <- list.files(hindcast_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+ process_chl_files(file = file_name, model_name = "Hindcast")
+}
+
+#Aplying the process_chl_files function to CNRM hist (1985-2014). Warning: it takes around 4-5 hours to process all the years and depths categories. 
+files_cnrm <- list.files(cnrm_hist_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files_cnrm){
+ process_chl_files(file = file_name, model_name = "CNRM_hist")
+}
+
+#Aplying the process_chl_files function to GFDL hist (1985-2014). Warning: it takes #around 4-5 hours to process all the years and depths categories. 
+files_gfdl <- list.files(gfdl_hist_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files_gfdl){
+ process_chl_files(file = file_name, model_name = "GFDL_hist")
+}
+
+#Aplying the process_chl_files function to the SSP1-2.6 CNRM future period 2040s (2040-2049). Warning: it takes around 3 hours to process all the years and depths categories. 
+files <- list.files(ssp1_2040s_cnrm_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_chl_files(file = file_name, model_name = "SSP1_2040s_CNRM")
+}
+
+#Aplying the process_chl_files function to SSP1-2.6 CNRM future period 2060s (2060-2069). Warning: it takes around 3 hours to process all the years and depths categories. 
+files <- list.files(ssp1_2060s_cnrm_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_chl_files(file = file_name, model_name = "SSP1_2060s_CNRM")
+}
+
+#Aplying the process_chl_files function to the SSP3-7.0 CNRM future period 2040s (2040-2049). Warning: it takes around 3 hours to process all the years and depths categories. 
+files <- list.files(ssp3_2040s_cnrm_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_chl_files(file = file_name, model_name = "SSP3_2040s_CNRM") 
+}
+
+#Aplying the process_chl_files function to the SSP3-7.0 CNRM future period 2060s (2060-2069). Warning: it takes around 3 hours to process all the years and depths categories.
+files <- list.files(ssp3_2060s_cnrm_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_chl_files(file = file_name, model_name = "SSP3_2060s_CNRM") 
+}
+
+#GFDL:
+#Aplying the process_chl_files function to the SSP1-2.6 GFDL future period 2040s (2040-2049). Warning: it takes around 3 hours to process all the years and depths categories. 
+files <- list.files(ssp1_2040s_gfdl_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_chl_files(file = file_name, model_name = "SSP1_2040s_GFDL") 
+}
+
+#Aplying the process_chl_files function to SSP1-2.6 GFDL future period 2060s (2060-2069). Warning: it takes around 3 hours to process all the years and depths categories.
+files <- list.files(ssp1_2060s_gfdl_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_chl_files(file = file_name, model_name = "SSP1_2060s_GFDL") 
+}
+
+#Aplying the process_chl_files function to the SSP3-7.0 GFDL future period 2040s (2040-2049). Warning: it takes around 3 hours to process all the years and depths categories. 
+files <- list.files(ssp3_2040s_gfdl_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_chl_files(file = file_name, model_name = "SSP3_2040s_GFDL") 
+}
+
+#Aplying the process_chl_files function to the SSP3-7.0 GFDL future period 2060s (2060-2069). Warning: it takes around 3 hours to process all the years and depths categories.
+files <- list.files(ssp3_2060s_gfdl_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_chl_files(file = file_name, model_name = "SSP3_2060s_GFDL") 
+}
+```
+
+##### Function to process the monthly mean per depth category considering all the period (historical and hindcast: 1990-2014; futures: 2040-2049 and 2060-2069) and save the rasters
+```{r}
+stack_and_save <- function(var_path, i_depth, i_month, model_name, 
+                           var_folder_output = "CHL_interpolated", years = c(1990:2014)) {
+  read_path <- file.path(var_path, i_depth, i_month)
+  output_path <- here("data", "derived_data", "outputs_for_modelling", 
+                      "variables", "NEMO-ERSEM", var_folder_output, model_name, i_depth)
+  dir.create(output_path, recursive = T, showWarnings = T)
+  month_raster <- list()
+  
+  for(i_year in years){
+    load(file = file.path(read_path, i_year, "chlorophyll_raster.RData"))
+    month_raster[[length(month_raster) + 1]] <- chl_raster_mask
+  }
+  
+  month_stack <- stack(month_raster)
+  month_mean <- calc(month_stack, mean, na.rm = T)
+  
+  #save RData to external HD
+  save(month_mean, file = file.path(read_path, 
+                                    "mean_chlorophyll_raster.RData"))
+  #save RData to the project folder (notebook SSD)
+  save(month_mean, file = file.path(output_path, 
+                                    paste0(i_month, "_mean_chlorophyll_raster.RData")))
+  
+  #save Raster to external HD
+  writeRaster(month_mean, 
+              filename = file.path(read_path, 
+                                   "mean_chlorophyll_raster.tif"), 
+              format = "GTiff", 
+              overwrite = T)
+  
+  #save Raster to the project folder (notebook SSD)
+  writeRaster(month_mean, 
+              filename = file.path(output_path, 
+                                   paste0(i_month, "_mean_chlorophyll_raster.tif")), 
+              format = "GTiff", 
+              overwrite = T)
+}
+```
+
+```{r warning=FALSE, include=FALSE}
+#Warning: to run the stack_and_save function you need to had processed the files per year with the process_chl_files function.
+
+#Aplying the stack_and_save function 
+depths_vector = c("0.5m", "0.5-200m")
+months_vector = c("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+
+for (model_name in names(model_years)) {
+  for (i_depth in depths_vector) {
+    for (i_month in months_vector) {
+      stack_and_save(var_path = file.path(nemo_path, "Outputs", "CHL_interpolated", model_name),
+                     i_depth = i_depth, i_month = i_month, model_name = model_name,
+                     var_folder_output = "CHL_interpolated", years = model_years[[model_name]])
+    }
+  }
+}
+```
+
+##### Function to calculate the final mean using the monthly mean from each depth category
+```{r}
+#Warning: to run this function you need to had processed the files per year with the process_temp_files function and the monthly means with the stack_and_save.
+
+annual_mean_from_monthly <- function(var_path, i_depth, model_name, 
+                                     var_folder_output = "CHL_interpolated") {
+  
+  months <- c("jan", "feb", "mar", "apr", "may", "jun", 
+              "jul", "aug", "sep", "oct", "nov", "dec")
+  
+  monthly_means <- list()
+  
+  for (m in months) {
+    file_path <- file.path(var_path, i_depth, m, "mean_chlorophyll_raster.RData")
+    
+    if (file.exists(file_path)) {
+      load(file_path) 
+      monthly_means[[length(monthly_means) + 1]] <- month_mean
+    }
+  }
+  
+  if (length(monthly_means) == 12) {
+    annual_mean <- calc(stack(monthly_means), mean, na.rm = TRUE)
+    
+    # Path to save in the external HD
+    path_hd <- file.path(var_path, i_depth)
+    
+    # Path to salve in the project folder (SSD laptop)
+    path_ssd <- here("data", "derived_data", "outputs_for_modelling", 
+                     "variables", "NEMO-ERSEM", var_folder_output, model_name, i_depth)
+    dir.create(path_ssd, recursive = TRUE, showWarnings = FALSE)
+    
+    # Saving RData
+    save(annual_mean, file = file.path(path_hd, "annual_mean_chlorophyll_raster.RData"))
+    save(annual_mean, file = file.path(path_ssd, "annual_mean_chlorophyll_raster.RData"))
+    
+    # Saving Raster
+    writeRaster(annual_mean, file.path(path_hd, "annual_mean_chlorophyll_raster.tif"),
+                format = "GTiff", overwrite = TRUE)
+    writeRaster(annual_mean, file.path(path_ssd, "annual_mean_chlorophyll_raster.tif"),
+                format = "GTiff", overwrite = TRUE)
+  }
+}
+```
+
+```{r message = FALSE, include=FALSE}
+depths_vector <- c("0.5m", "0.5-200m")
+
+for (model_name in names(model_years)) {
+  for (i_depth in depths_vector) {
+    annual_mean_from_monthly(
+      var_path = file.path(nemo_path, "Outputs", "CHL_interpolated", model_name),
+      i_depth = i_depth, model_name = model_name,
+      var_folder_output = "CHL_interpolated")
+  }
+}
+
+```
+
+### 7. Nitrate (mmol/m3)
+
+From NEMO-ERSEM outputs.
+
+
+#### Define paths to nitrate data
+```{r}
+# Define paths to data on external drive
+## Historical periods
+cnrm_hist_path <- file.path(nemo_path, "Nitrate", "CNRM_hist")
+gfdl_hist_path <- file.path(nemo_path, "Nitrate", "GFDL_hist")
+
+## Hindcast period
+hindcast_path <- file.path(nemo_path, "Hindcast", "Nitrate")
+
+## Future periods
+ssp1_2040s_cnrm_path <- file.path(nemo_path, "Nitrate", "CNRM_ssp126", "2040s")
+ssp1_2060s_cnrm_path <- file.path(nemo_path, "Nitrate", "CNRM_ssp126", "2060s")
+ssp3_2040s_cnrm_path <- file.path(nemo_path, "Nitrate", "CNRM_ssp370", "2040s")
+ssp3_2060s_cnrm_path <- file.path(nemo_path, "Nitrate", "CNRM_ssp370", "2060s")
+
+ssp1_2040s_gfdl_path <- file.path(nemo_path, "Nitrate", "GFDL_ssp126", "2040s")
+ssp1_2060s_gfdl_path <- file.path(nemo_path, "Nitrate", "GFDL_ssp126", "2060s")
+ssp3_2040s_gfdl_path <- file.path(nemo_path, "Nitrate", "GFDL_ssp370", "2040s")
+ssp3_2060s_gfdl_path <- file.path(nemo_path, "Nitrate", "GFDL_ssp370", "2060s")
+```
+
+```{r message=FALSE, warning=FALSE, include=FALSE}
+
+process_n3_files <- function(file, model_name, which_months = c(1:12)) {
+  depth_categories <- list(
+    "0.5m" = c(0.5),
+    "0.5-200m" = c(0.5, 200))
+  months_vec <- c("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+  
+  print(paste0("Openning file ", file))
+  nc_data <- nc_open(file)
+  time_values <- ncvar_get(nc_data, "time")
+  time_dates <- as.POSIXct(time_values, origin = "1900-01-01", tz = "UTC")
+  time_years <- as.numeric(format(time_dates, "%Y"))
+  
+  lat <- t(ncvar_get(nc_data, "nav_lat"))
+  lon <- t(ncvar_get(nc_data, "nav_lon"))
+  depth <- ncvar_get(nc_data, "depth")
+  depth_weight <- c(0.5, diff(depth))
+  
+  valid_depths <- which(depth >= 0.5 & depth <= 200)
+  valid_weight <- depth_weight[valid_depths]
+
+  n3_data <- ncvar_get(nc_data, "N3_n", start = c(1, 1, valid_depths[1], 1), count = c(-1, -1, length(valid_depths), -1))
+  
+  #Have to transpose chl_data and correct lat (flip)
+  n3_data <- aperm(n3_data, c(2,1,3,4))
+  n3_data <- n3_data[seq(dim(n3_data)[1],1),,,]
+  # yflip_raster <- raster(n3_data_yflip[,,1,1])
+  # plot(yflip_raster)
+  
+  for (t in which_months) {
+    month_index <- t
+    year_index <- time_years[t]
+    print(paste("Processing month:", month_index, "of year:", year_index))
+    
+    layer_means <- sapply(depth_categories, function(d_range) {
+      print(paste("  Processing depth range:", paste(d_range, collapse = "-"), "m"))
+      idx <- which(depth >= d_range[1] & depth <= d_range[length(d_range)])
+      #apply(n3_data[,,idx,t], c(1,2), weighted.mean, valid_weight[idx], na.rm = T)
+      apply(n3_data[,,idx,t], c(1,2), function(x) sum(x * valid_weight[idx], na.rm = T))
+    }, simplify = FALSE)
+    
+    for (cat in names(layer_means)) {
+      n3_raster <- raster(layer_means[[cat]])
+      extent(n3_raster) <- c(min(lon), max(lon), min(lat), max(lat))
+      crs(n3_raster) <- raster::crs(FAO_Atl_raster)
+      #plot(n3_raster)
+      
+      n3_raster_filled <- focal(n3_raster, w = matrix(1, 3, 5), fun = mean, na.rm = TRUE)
+      n3_raster_resampled <- resample(n3_raster_filled, FAO_Atl_raster, method = "bilinear")
+      n3_raster_mask <- mask(n3_raster_resampled, FAO_Atl_raster)
+      #plot(n3_raster_mask)
+      
+      n3_raster_mask <- setValues(n3_raster_mask, getValues(n3_raster_mask))
+      save_path <- file.path(file.path(nemo_path, "Outputs"), "N3_interpolated", model_name, cat, months_vec[t], year_index)
+      dir.create(save_path, recursive = T, showWarnings = T)
+      save(n3_raster_mask, file = file.path(save_path, "nitrate_raster.RData"))
+    }
+  }
+  nc_close(nc_data)
+  print(paste0("Closing file"))
+  Sys.sleep(5)
+}
+```
+
+```{r message=FALSE, warning=FALSE, include=FALSE}
+files <- list.files(hindcast_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){ #(!COMPLETED!)
+ process_n3_files(file = file_name, model_name = "Hindcast")
+}
+
+#Aplying the process_chl_files function to CNRM hist (1985-2014). Warning: it takes around X hours to process all the years and depths categories.
+files_cnrm <- list.files(cnrm_hist_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files_cnrm){ #(!COMPLETED!)
+ process_n3_files(file = file_name, model_name = "CNRM_hist")
+}
+
+#Aplying the process_chl_files function to GFDL hist (1985-2014). Warning: it takes around X hours to process all the years and depths categories.
+files_gfdl <- list.files(gfdl_hist_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files_gfdl){  #(!COMPLETED!)
+ process_n3_files(file = file_name, model_name = "GFDL_hist")
+}
+
+#Aplying the process_n3_files function to the SSP1-2.6 CNRM future period 2040s (2040-2049). Warning: it takes around 3 hours to process all the years and depths categories.
+files <- list.files(ssp1_2040s_cnrm_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_n3_files(file = file_name, model_name = "SSP1_2040s_CNRM")
+}
+
+#Aplying the process_n3_files function to SSP1-2.6 CNRM future period 2060s (2060-2069). Warning: it takes around 3 hours to process all the years and depths categories.
+files <- list.files(ssp1_2060s_cnrm_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_n3_files(file = file_name, model_name = "SSP1_2060s_CNRM")
+}
+
+#Aplying the process_n3_files function to the SSP3-7.0 CNRM future period 2040s (2040-2049). Warning: it takes around 3 hours to process all the years and depths categories.
+files <- list.files(ssp3_2040s_cnrm_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_n3_files(file = file_name, model_name = "SSP3_2040s_CNRM")
+}
+
+#Aplying the process_n3_files function to the SSP3-7.0 CNRM future period 2060s (2060-2069). Warning: it takes around 3 hours to process all the years and depths categories.
+files <- list.files(ssp3_2060s_cnrm_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_n3_files(file = file_name, model_name = "SSP3_2060s_CNRM")
+}
+
+#GFDL:
+#Aplying the process_n3_files function to the SSP1-2.6 GFDL future period 2040s (2040-2049). Warning: it takes around 3 hours to process all the years and depths categories.
+files <- list.files(ssp1_2040s_gfdl_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_n3_files(file = file_name, model_name = "SSP1_2040s_GFDL")
+}
+
+#Aplying the process_n3_files function to SSP1-2.6 GFDL future period 2060s (2060-2069). Warning: it takes around 3 hours to process all the years and depths categories.
+files <- list.files(ssp1_2060s_gfdl_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_n3_files(file = file_name, model_name = "SSP1_2060s_GFDL")
+}
+
+#Aplying the process_n3_files function to the SSP3-7.0 GFDL future period 2040s (2040-2049). Warning: it takes around 3 hours to process all the years and depths categories.
+files <- list.files(ssp3_2040s_gfdl_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_n3_files(file = file_name, model_name = "SSP3_2040s_GFDL")
+}
+
+#Aplying the process_n3_files function to the SSP3-7.0 GFDL future period 2060s (2060-2069). Warning: it takes around 3 hours to process all the years and depths categories. 
+files <- list.files(ssp3_2060s_gfdl_path, pattern = ".*\\.nc$", full.names = TRUE)
+for(file_name in files){
+  process_n3_files(file = file_name, model_name = "SSP3_2060s_GFDL") 
+}
+```
+
+##### Function to process the monthly mean per depth category considering all the period (historical and hindcast: 1990-2014; futures: 2040-2049 and 2060-2069) and save the rasters
+
+```{r}
+stack_and_save <- function(var_path, i_depth, i_month, model_name, 
+                           var_folder_output = "N3_interpolated", years = c(1990:2014)) {
+  read_path <- file.path(var_path, i_depth, i_month)
+  output_path <- here("data", "derived_data", "outputs_for_modelling", 
+                      "variables", "NEMO-ERSEM", var_folder_output, model_name, i_depth)
+  dir.create(output_path, recursive = T, showWarnings = T)
+  month_raster <- list()
+  
+  for(i_year in years){
+    load(file = file.path(read_path, i_year, "nitrate_raster.RData"))
+    month_raster[[length(month_raster) + 1]] <- n3_raster_mask
+  }
+  
+  month_stack <- stack(month_raster)
+  month_mean <- calc(month_stack, mean, na.rm = T)
+  
+  #save RData to external HD
+  save(month_mean, file = file.path(read_path, 
+                                    "mean_nitrate_raster.RData"))
+  #save RData to the project folder (notebook SSD)
+  save(month_mean, file = file.path(output_path, 
+                                    paste0(i_month, "_mean_nitrate_raster.RData")))
+  
+  #save Raster to external HD
+  writeRaster(month_mean, 
+              filename = file.path(read_path, 
+                                   "mean_nitrate_raster.tif"), 
+              format = "GTiff", 
+              overwrite = T)
+  
+  #save Raster to the project folder (notebook SSD)
+  writeRaster(month_mean, 
+              filename = file.path(output_path, 
+                                   paste0(i_month, "_mean_nitrate_raster.tif")), 
+              format = "GTiff", 
+              overwrite = T)
+}
+```
+
+```{r warning=FALSE, include=FALSE}
+#Warning: to run the stack_and_save function you need to had processed the files per year with the process_n3_files function.
+
+#Aplying the stack_and_save function 
+depths_vector = c("0.5m", "0.5-200m")
+months_vector = c("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+
+for (model_name in names(model_years)) {
+  for (i_depth in depths_vector) {
+    for (i_month in months_vector) {
+      stack_and_save(var_path = file.path(nemo_path, "Outputs", "N3_interpolated", model_name),
+                     i_depth = i_depth, i_month = i_month, model_name = model_name,
+                     var_folder_output = "N3_interpolated", years = model_years[[model_name]])
+    }
+  }
+}
+```
+
+##### Function to calculate the final mean using the monthly mean from each depth category
+```{r}
+#Warning: to run this function you need to had processed the files per year with the process_temp_files function and the monthly means with the stack_and_save.
+
+annual_mean_from_monthly <- function(var_path, i_depth, model_name, 
+                                     var_folder_output = "N3_interpolated") {
+  
+  months <- c("jan", "feb", "mar", "apr", "may", "jun", 
+              "jul", "aug", "sep", "oct", "nov", "dec")
+  
+  monthly_means <- list()
+  
+  for (m in months) {
+    file_path <- file.path(var_path, i_depth, m, "mean_nitrate_raster.RData")
+    
+    if (file.exists(file_path)) {
+      load(file_path) 
+      monthly_means[[length(monthly_means) + 1]] <- month_mean
+    }
+  }
+  
+  if (length(monthly_means) == 12) {
+    annual_mean <- calc(stack(monthly_means), mean, na.rm = TRUE)
+    
+    # Path to save in the external HD
+    path_hd <- file.path(var_path, i_depth)
+    
+    # Path to salve in the project folder (SSD laptop)
+    path_ssd <- here("data", "derived_data", "outputs_for_modelling", 
+                     "variables", "NEMO-ERSEM", var_folder_output, model_name, i_depth)
+    dir.create(path_ssd, recursive = TRUE, showWarnings = FALSE)
+    
+    # Saving RData
+    save(annual_mean, file = file.path(path_hd, "annual_mean_nitrate_raster.RData"))
+    save(annual_mean, file = file.path(path_ssd, "annual_mean_nitrate_raster.RData"))
+    
+    # Saving Raster
+    writeRaster(annual_mean, file.path(path_hd, "annual_mean_nitrate_raster.tif"),
+                format = "GTiff", overwrite = TRUE)
+    writeRaster(annual_mean, file.path(path_ssd, "annual_mean_nitrate_raster.tif"),
+                format = "GTiff", overwrite = TRUE)
+  }
+}
+```
+
+```{r message = FALSE, include=FALSE}
+
+depths_vector <- c("0.5m", "0.5-200m")
+
+for (model_name in names(model_years)) {
+  for (i_depth in depths_vector) {
+    annual_mean_from_monthly(
+      var_path = file.path(nemo_path, "Outputs", "N3_interpolated", model_name),
+      i_depth = i_depth, model_name = model_name,
+      var_folder_output = "N3_interpolated")
+  }
+}
+
+```
+

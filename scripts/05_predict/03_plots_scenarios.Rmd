@@ -1,0 +1,306 @@
+```{r include=FALSE}
+library(raster)
+library(ggplot2)
+library(cowplot)
+library(here)
+library(dplyr)
+library(scales)
+library(grid)
+library(sf)
+```
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+start_year <- "1984"
+end_year <- "2020"
+
+model_names <- c("CNRM", "GFDL")
+species_codes <- paste0("SP", 1:13)
+# Final k values used in the manuscript (SP1-SP13).
+selected_k <- c(SP1 = 6, SP2 = 6, SP3 = 6, SP4 = 6, SP5 = 5, SP6 = 4, SP7 = 4,
+                SP8 = 6, SP9 = 6, SP10 = 7, SP11 = 4, SP12 = 4, SP13 = 4)
+
+abs_width <- 11.2 #11.2 for SP1, 12 for SP1
+abs_height <- 10 #10 for SP1
+diff_width <- 11 #11 for SP1
+diff_height <- 10.5 #10.5 for SP1
+eez_line <- 0.1
+```
+
+```{r}
+prob_breaks <- c(0, 0.2, 0.4, 0.6, 0.8, 1)
+prob_colors <- c("#dee2e5", "#84b7d5", "#3fb27f", "#ffbf53", "#ed8822", "#a22922")
+
+diff_breaks <- c(-0.8, -0.6, -0.4, -0.2, 0, 0.2, 0.4, 0.6, 0.8)
+diff_colors <- c("#460580", "#24468c", "#2b5d80", "#84b7d5", "#dee2e5", "#3fb27f", "#ffbf53", "#ed8822", "#a22922")
+
+mask_list <- c(
+  SP4 = "FAO_South_Central_West_0.05.tif",
+  SP5 = "FAO_West_0.05.tif",
+  SP6 = "FAO_South_Central_West_0.05.tif",
+  SP7 = "FAO_South_Central_West_0.05.tif",
+  SP12 = "FAO_South_West_0.05.tif",
+  SP13 = "FAO_South_West_0.05.tif")
+
+plot_limits <- list(
+  SP13 = list(x = c(2, -10), y = c(10, 0)),
+  SP12 = list(x = c(0, -10), y = c(0, 0)),
+  SP4 = list(x = c(0, -10), y = c(0, 0)),
+  SP5 = list(x = c(0, -10), y = c(10, -30)),
+  SP6 = list(x = c(0, -10), y = c(0, 0)),
+  SP7 = list(x = c(0, -10), y = c(0, 0)),
+  default = list(x = c(-2, 0), y = c(0, 0)))
+
+sf::sf_use_s2(FALSE)
+
+#The World Exclusive Economic Zones shapefile (version 12; Flanders Marine Institute, 2023) must be downloaded from Marine Regions and extracted into the data/raw_data/spatial/ directory 
+eez_base <- st_read(here::here("data", "raw_data", "spatial", "eez_v12.shp"), quiet = TRUE)
+eez_base <- st_make_valid(eez_base)
+
+atl_mask <- raster(here::here("data", "derived_data", "FAO_Atlantic_raster_0.05.tif"))
+atl_mask <- crop(atl_mask, extent(xmin(atl_mask), 40, -60, 70))
+
+atl_footprint <- atl_mask
+values(atl_footprint) <- ifelse(is.na(values(atl_footprint)), NA, 1)
+
+atl_footprint <- aggregate(atl_footprint, fact = 10, fun = max, na.rm = TRUE)
+atl_poly <- st_as_sf(rasterToPolygons(atl_footprint, fun = function(x) !is.na(x), dissolve = TRUE))
+
+eez_base <- st_intersection(eez_base, atl_poly)
+
+lme_base <- st_read(here::here("data", "raw_data", "spatial", "lme_south.shp"), quiet = TRUE)
+lme_base <- st_make_valid(lme_base)
+
+model_info <- list(
+  GFDL = list(
+    abs_labels = c("Hindcast", "GFDL_hist", "SSP1_2040s_GFDL", "SSP1_2060s_GFDL", "SSP3_2040s_GFDL", "SSP3_2060s_GFDL"),
+    abs_titles = c("Hindcast", "GFDL Historical", "GFDL SSP1-2.6 2040s", "GFDL SSP1-2.6 2060s", "GFDL SSP3-7.0 2040s", "GFDL SSP3-7.0 2060s"),
+    diff_labels = c("GFDL_hist", "SSP1_2040s_GFDL", "SSP1_2060s_GFDL", "SSP3_2040s_GFDL", "SSP3_2060s_GFDL"),
+    diff_titles = c("GFDL Historical", "GFDL SSP1-2.6 2040s", "GFDL SSP1-2.6 2060s", "GFDL SSP3-7.0 2040s", "GFDL SSP3-7.0 2060s")),
+  CNRM = list(
+    abs_labels = c("Hindcast", "CNRM_hist", "SSP1_2040s_CNRM", "SSP1_2060s_CNRM", "SSP3_2040s_CNRM", "SSP3_2060s_CNRM"),
+    abs_titles = c("Hindcast", "CNRM Historical", "CNRM SSP1-2.6 2040s", "CNRM SSP1-2.6 2060s", "CNRM SSP3-7.0 2040s", "CNRM SSP3-7.0 2060s"),
+    diff_labels = c("CNRM_hist", "SSP1_2040s_CNRM", "SSP1_2060s_CNRM", "SSP3_2040s_CNRM", "SSP3_2060s_CNRM"),
+    diff_titles = c("CNRM Historical", "CNRM SSP1-2.6 2040s", "CNRM SSP1-2.6 2060s", "CNRM SSP3-7.0 2040s", "CNRM SSP3-7.0 2060s")))
+```
+
+```{r}
+read_raster <- function(species_code, model_label, selection) {
+  file <- list.files(
+    here::here("product", "results_SCAMs", "projections", paste0(start_year, "_", end_year), model_label, species_code),
+    pattern = paste0(species_code, "_", model_label, selection, ".tif$"),
+    full.names = TRUE)[1]
+  raster(file)
+}
+
+has_custom_mask <- function(species_code) {
+  species_code %in% names(mask_list)
+}
+
+read_mask <- function(species_code) {
+  mask_file <- if (has_custom_mask(species_code)) mask_list[[species_code]] else "FAO_Atlantic_raster_0.05.tif"
+  raster(here::here("data", "derived_data", mask_file))
+}
+
+get_extent <- function(species_code) {
+  m <- read_mask(species_code)
+  if (!(species_code %in% names(mask_list))) {
+    ext <- extent(m)
+    return(extent(ext@xmin, 40, -60, 70))
+  }
+  valid_cells <- Which(!is.na(m), cells = TRUE)
+  valid_xy <- xyFromCell(m, valid_cells)
+  extent(min(valid_xy[, 1]), max(valid_xy[, 1]), min(valid_xy[, 2]), max(valid_xy[, 2]))
+}
+
+get_plot_limits <- function(species_code) {
+  offs <- if (species_code %in% names(plot_limits)) plot_limits[[species_code]] else plot_limits$default
+  ext <- get_extent(species_code)
+  list(x = c(ext@xmin + offs$x[1], ext@xmax + offs$x[2]), y = c(ext@ymin + offs$y[1], ext@ymax + offs$y[2]))
+}
+
+read_eez <- function(species_code) {
+  ext <- get_extent(species_code)
+  eez <- st_crop(eez_base, xmin = ext@xmin, xmax = ext@xmax, ymin = ext@ymin, ymax = ext@ymax)
+  if (nrow(eez) == 0) return(NULL)
+  eez
+}
+
+to_df <- function(r) {
+  df <- as.data.frame(r, xy = TRUE, na.rm = FALSE)
+  colnames(df) <- c("x", "y", "value")
+  df
+}
+
+get_masked_df <- function(species_code, r) {
+  if (!(species_code %in% names(mask_list))) return(to_df(r))
+  m <- read_mask(species_code)
+  m2 <- crop(m, r)
+  r2 <- crop(r, m2)
+  to_df(mask(r2, m2))
+}
+```
+
+```{r}
+prob_scale <- scale_fill_gradientn(colours = prob_colors, breaks = prob_breaks, labels = prob_breaks, limits = c(0, 1), na.value = "white", guide = guide_colorbar(title = "Probability of occurrence"))
+
+diff_scale <- scale_fill_gradientn(colours = diff_colors, breaks = diff_breaks, labels = diff_breaks, limits = c(-1, 1), values = scales::rescale(diff_breaks), na.value = "white", guide = guide_colorbar(title = "Difference in probability of occurrence"))
+
+make_map <- function(df, fill_scale, eez = NULL, lme = NULL, title_size = 11, show_legend = FALSE, ocean_df = NULL) {
+  p <- ggplot() +
+    { if (!is.null(ocean_df)) geom_raster(data = ocean_df, aes(x = x, y = y), fill = "#dee2e5") } +
+    geom_raster(data = df[!is.na(df$value), ], aes(x = x, y = y, fill = value)) +
+    fill_scale +
+    coord_cartesian() +
+    theme_bw() +
+    theme(
+      strip.text = element_text(face = "bold", size = title_size),
+      panel.spacing = unit(0, "lines"),
+      plot.margin = margin(0, 0, 0, 0),
+      panel.grid = element_blank(),
+      legend.position = if (show_legend) "right" else "none",
+      legend.justification = c(0.5, 0),
+      legend.box.spacing = unit(0.1, "pt"),
+      axis.title = element_blank(),
+      axis.text = element_text(size = 11, color = "black"))
+
+  if (!is.null(eez)) p <- p + geom_sf(data = eez, inherit.aes = FALSE, fill = NA, color = "black", linewidth = eez_line)
+  if (!is.null(lme)) p <- p + geom_sf(data = lme, inherit.aes = FALSE, fill = NA, color = "black", linewidth = eez_line, linetype = 2)
+
+  p
+}
+```
+
+```{r}
+get_ocean_df <- function(species_code) {
+  ext <- get_extent(species_code)
+  r <- crop(atl_mask, ext)
+  df <- as.data.frame(r, xy = TRUE, na.rm = FALSE)
+  colnames(df) <- c("x", "y", "value")
+  df[!is.na(df$value), ]
+}
+
+save_abs_panel <- function(species_code, model_name, selection) {
+  info <- model_info[[model_name]]
+  lims <- get_plot_limits(species_code)
+  eez <- read_eez(species_code)
+  ocean_df <- get_ocean_df(species_code)
+
+  df_all <- Map(function(label, title) {
+    r <- read_raster(species_code, label, selection)
+    df <- get_masked_df(species_code, r)
+    df$panel <- title
+    df
+  }, info$abs_labels, info$abs_titles) |> bind_rows()
+  df_all$panel <- factor(df_all$panel, levels = info$abs_titles)
+
+  p <- make_map(df_all, prob_scale, eez = eez, lme = lme_base, show_legend = TRUE, ocean_df = ocean_df) +
+    scale_x_continuous(limits = lims$x, expand = c(0, 0), labels = scales::label_number()) +
+    scale_y_continuous(limits = lims$y, expand = c(0, 0), labels = scales::label_number()) +
+    facet_wrap(~panel, ncol = 3) +
+    guides(fill = guide_colorbar(title = "Probability\nof occurrence", title.position = "top", title.hjust = 0.5, frame.colour = "black", frame.linewidth = 0.2)) +
+    theme(
+      legend.title = element_text(size = 11),
+      legend.text = element_text(size = 11),
+      legend.key.width = unit(0.6, "cm"),
+      legend.key.height = unit(2.3, "cm"))
+
+  ggsave(here::here("product", "results_SCAMs", "projections", paste0(start_year, "_", end_year), "combined_projections", species_code, paste0(species_code, selection, "_", model_name, ".png")), p, width = abs_width, height = abs_height, dpi = 500)
+}
+
+save_diff_panel <- function(species_code, model_name, selection) {
+  info <- model_info[[model_name]]
+  lims <- get_plot_limits(species_code)
+  eez <- read_eez(species_code)
+  hist_r <- read_raster(species_code, info$diff_labels[1], selection)
+  ocean_df <- get_ocean_df(species_code)
+
+  df_all <- Map(function(label, title) {
+    r2 <- read_raster(species_code, label, selection)
+    r_diff <- r2 - hist_r
+    df <- get_masked_df(species_code, r_diff)
+    df$panel <- title
+    df
+  }, info$diff_labels[-1], info$diff_titles[-1]) |> bind_rows()
+
+  p <- make_map(df_all, diff_scale, eez = eez, lme = lme_base, title_size = 14, show_legend = TRUE, ocean_df = ocean_df) +
+    scale_x_continuous(limits = lims$x, expand = c(0, 0), labels = scales::label_number()) +
+    scale_y_continuous(limits = lims$y, expand = c(0, 0), labels = scales::label_number()) +
+    facet_wrap(~panel, ncol = 2) +
+    guides(fill = guide_colorbar(title = "Difference in\nprobability\nof occurrence", title.position = "top", title.hjust = 0.5, frame.colour = "black", frame.linewidth = 0.2)) +
+    theme(
+      legend.title = element_text(size = 12),
+      legend.text = element_text(size = 12),
+      legend.key.width = unit(0.6, "cm"),
+      legend.key.height = unit(2.3, "cm"))
+
+  ggsave(
+    here::here("product", "results_SCAMs", "projections", paste0(start_year, "_", end_year), "combined_projections", species_code, paste0(species_code, selection, "_diff_", info$diff_labels[1], ".png")),
+    p, width = diff_width, height = diff_height, dpi = 500, bg = "white")
+}
+
+save_diff_panel_by_decade <- function(species_code, selection) {
+  lims <- get_plot_limits(species_code)
+  eez <- read_eez(species_code)
+  ocean_df <- get_ocean_df(species_code)
+
+  decade_labels <- list(
+    "2040s" = c("SSP1_2040s", "SSP3_2040s"),
+    "2060s" = c("SSP1_2060s", "SSP3_2060s"))
+
+  decade_titles <- list(
+    "2040s" = c("SSP1-2.6 2040s", "SSP3-7.0 2040s"),
+    "2060s" = c("SSP1-2.6 2060s", "SSP3-7.0 2060s"))
+
+  for (decade in names(decade_labels)) {
+    df_all <- lapply(model_names, function(model_name) {
+      info <- model_info[[model_name]]
+      hist_r <- read_raster(species_code, info$diff_labels[1], selection)
+      labels <- info$diff_labels[grepl(paste(decade_labels[[decade]], collapse = "|"), info$diff_labels)]
+      titles <- paste(model_name, decade_titles[[decade]])
+
+      Map(function(label, title) {
+        r2 <- read_raster(species_code, label, selection)
+        r_diff <- r2 - hist_r
+        df <- get_masked_df(species_code, r_diff)
+        df$panel <- title
+        df
+      }, labels, titles) |> bind_rows()
+    }) |> bind_rows()
+
+    panel_levels <- as.vector(outer(model_names, decade_titles[[decade]], function(m, t) paste(m, t)))
+    df_all$panel <- factor(df_all$panel, levels = panel_levels)
+
+    p <- make_map(df_all, diff_scale, eez = eez, lme = lme_base, title_size = 14, show_legend = TRUE, ocean_df = ocean_df) +
+      scale_x_continuous(limits = lims$x, expand = c(0, 0), labels = scales::label_number()) +
+      scale_y_continuous(limits = lims$y, expand = c(0, 0), labels = scales::label_number()) +
+      facet_wrap(~panel, ncol = 2) +
+      guides(fill = guide_colorbar(title = "Difference in\nprobability\nof occurrence", title.position = "top", title.hjust = 0.5, frame.colour = "black", frame.linewidth = 0.2)) +
+      theme(
+        legend.title = element_text(size = 12),
+        legend.text = element_text(size = 12),
+        legend.key.width = unit(0.6, "cm"),
+        legend.key.height = unit(2.3, "cm"))
+
+    ggsave(
+      here::here("product", "results_SCAMs", "projections", paste0(start_year, "_", end_year), "combined_projections", species_code, paste0(species_code, selection, "_diff_", decade, ".png")),
+      p, width = diff_width, height = diff_height, dpi = 500, bg = "white")
+  }
+}
+```
+
+```{r}
+# for (model in model_names) {
+#   for (species in species_codes) {
+#     selection <- paste0("_k", selected_k[[species]])
+#     save_abs_panel(species, model, selection)
+#     save_diff_panel(species, model, selection)
+#   }
+# }
+
+for (species in species_codes) {
+  selection <- paste0("_k", selected_k[[species]])
+  save_diff_panel_by_decade(species, selection)
+}
+```
+

@@ -1,0 +1,112 @@
+```{r include=FALSE}
+library(raster)
+library(sf)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(here)
+```
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+start_year <- "1984"
+end_year <- "2020"
+
+species_codes <- paste0("SP", 1:13)
+proj_dir <- here::here("product", "results_SCAMs", "projections", paste0(start_year, "_", end_year))
+# Final k values used in the manuscript (SP1-SP13).
+selected_k <- c(SP1 = 6, SP2 = 6, SP3 = 6, SP4 = 6, SP5 = 5, SP6 = 4, SP7 = 4,
+                SP8 = 6, SP9 = 6, SP10 = 7, SP11 = 4, SP12 = 4, SP13 = 4)
+
+sf::sf_use_s2(FALSE)
+lme_base <- st_read(here::here("data", "raw_data", "spatial", "lme_south.shp"), quiet = TRUE)
+lme_base <- st_make_valid(lme_base)
+
+scenarios <- tibble(
+  hist_label = c("GFDL_hist", "GFDL_hist", "GFDL_hist", "GFDL_hist", "CNRM_hist", "CNRM_hist", "CNRM_hist", "CNRM_hist"),
+  scen_label = c("SSP1_2040s_GFDL", "SSP1_2060s_GFDL", "SSP3_2040s_GFDL", "SSP3_2060s_GFDL",
+                 "SSP1_2040s_CNRM", "SSP1_2060s_CNRM", "SSP3_2040s_CNRM", "SSP3_2060s_CNRM"),
+  scen_name = c("GFDL SSP1-2.6 2040s", "GFDL SSP1-2.6 2060s", "GFDL SSP3-7.0 2040s", "GFDL SSP3-7.0 2060s",
+                "CNRM SSP1-2.6 2040s", "CNRM SSP1-2.6 2060s", "CNRM SSP3-7.0 2040s", "CNRM SSP3-7.0 2060s"))
+
+first_raster <- raster(file.path(proj_dir, "GFDL_hist", "SP1", paste0("SP1_GFDL_hist_k", selected_k[["SP1"]], ".tif")))
+
+lme_sp <- as(st_transform(lme_base, crs = crs(first_raster)), "Spatial")
+```
+
+```{r}
+out <- list()
+k <- 1
+
+for (sp in species_codes) {
+  selection <- paste0("_k", selected_k[[sp]])
+  first_file <- file.path(proj_dir, "GFDL_hist", sp, paste0(sp, "_GFDL_hist", selection, ".tif"))
+  r_ref <- raster(first_file)
+  
+  idx_lme <- cellFromPolygon(r_ref, lme_sp) |> unlist() |> unique()
+
+  for (hist_lab in unique(scenarios$hist_label)) {
+    hist_file <- list.files(
+      file.path(proj_dir, hist_lab, sp),
+      pattern = paste0("^", sp, "_", hist_lab, selection, "\\.tif$"),
+      full.names = TRUE)[1]
+
+    hist_vals <- values(raster(hist_file))
+    hist_lme <- hist_vals[idx_lme]
+
+    sc_use <- scenarios[scenarios$hist_label == hist_lab, ]
+
+    for (j in seq_len(nrow(sc_use))) {
+      scen_file <- list.files(
+        file.path(proj_dir, sc_use$scen_label[j], sp),
+        pattern = paste0("^", sp, "_", sc_use$scen_label[j], selection, "\\.tif$"),
+        full.names = TRUE)[1]
+
+      scen_vals <- values(raster(scen_file))
+      scen_lme <- scen_vals[idx_lme]
+
+      valid_both <- !is.na(hist_lme) & !is.na(scen_lme)
+
+      hist_use <- hist_lme[valid_both]
+      scen_use <- scen_lme[valid_both]
+
+      out[[k]] <- data.frame(
+        species = sp,
+        area = "LME",
+        scenario = sc_use$scen_name[j],
+
+        n_cells_lme = length(idx_lme),
+        n_hist_valid = sum(!is.na(hist_lme)),
+        n_scen_valid = sum(!is.na(scen_lme)),
+        n_both_valid = sum(valid_both),
+
+        hist_mean = mean(hist_use),
+        scen_mean = mean(scen_use),
+        pct_change = 100 * (mean(scen_use) - mean(hist_use)) / mean(hist_use),
+
+        diff_min = min(scen_use - hist_use),
+        diff_max = max(scen_use - hist_use))
+
+      k <- k + 1
+    }
+  }
+}
+
+results_long <- bind_rows(out)
+results_long$hist_mean <- round(results_long$hist_mean, 5)
+results_long$scen_mean <- round(results_long$scen_mean, 5)
+results_long$pct_change <- round(results_long$pct_change, 5)
+results_long$diff_min <- round(results_long$diff_min, 5)
+results_long$diff_max <- round(results_long$diff_max, 5)
+
+saveRDS(results_long, file = file.path(here::here("product", "results_SCAMs", "projections", "1984_2020", "changes_summaries"), "percentage_changes_SBS.Rds"))
+
+# results_long <- bind_rows(out)
+# results_long$hist_mean  <- round(results_long$hist_mean,  5)
+# results_long$scen_mean  <- round(results_long$scen_mean,  5)
+# results_long$pct_change <- round(results_long$pct_change, 5)
+# results_long$diff_min   <- round(results_long$diff_min,   5)
+# results_long$diff_max   <- round(results_long$diff_max,   5)
+# 
+# saveRDS(results_long, file = file.path(here::here("product", "results_SCAMs", "projections", "1984_2020", "changes_summaries"), "percentage_changes_SBS.Rds"))
+```

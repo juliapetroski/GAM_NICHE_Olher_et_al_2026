@@ -1,0 +1,387 @@
+---
+title: "07_driver_contribution"
+author: "Júlia Petroski Olher"
+date: "2026-09-14"
+output: html_document
+editor_options:
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+
+library(raster)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(here)
+library(scam)
+# Final k values used in the manuscript (SP1-SP13).
+selected_k <- c(SP1 = 6, SP2 = 6, SP3 = 6, SP4 = 6, SP5 = 5, SP6 = 4, SP7 = 4,
+                SP8 = 6, SP9 = 6, SP10 = 7, SP11 = 4, SP12 = 4, SP13 = 4)
+
+start_year <- "1984"
+end_year   <- "2020"
+
+species_codes <- paste0("SP", 1:13)
+
+scenarios <- tibble(
+  hist_label = c("GFDL_hist", "GFDL_hist", "GFDL_hist", "GFDL_hist",
+                 "CNRM_hist", "CNRM_hist", "CNRM_hist", "CNRM_hist"),
+  scen_label = c("SSP1_2040s_GFDL", "SSP1_2060s_GFDL",
+                 "SSP3_2040s_GFDL", "SSP3_2060s_GFDL",
+                 "SSP1_2040s_CNRM", "SSP1_2060s_CNRM",
+                 "SSP3_2040s_CNRM", "SSP3_2060s_CNRM"),
+  scen_name = c("GFDL SSP1-2.6 2040s", "GFDL SSP1-2.6 2060s",
+                "GFDL SSP3-7.0 2040s", "GFDL SSP3-7.0 2060s",
+                "CNRM SSP1-2.6 2040s", "CNRM SSP1-2.6 2060s",
+                "CNRM SSP3-7.0 2040s", "CNRM SSP3-7.0 2060s"))
+
+#testing
+# species_codes <- "SP1"
+# 
+# scenarios <- tibble(
+#   hist_label = c("GFDL_hist"),
+#   scen_label = c("SSP1_2040s_GFDL"),
+#   scen_name  = c("GFDL SSP1-2.6 2040s"))
+```
+
+```{r run, include=FALSE}
+mask_list <- c(
+  SP4  = "FAO_South_Central_West_0.05.tif",
+  SP5  = "FAO_West_0.05.tif",
+  SP6  = "FAO_South_Central_West_0.05.tif",
+  SP7  = "FAO_South_Central_West_0.05.tif",
+  SP12 = "FAO_South_West_0.05.tif",
+  SP13 = "FAO_South_West_0.05.tif")
+
+var_names <- c(
+  "x", "y", "MLD",
+  "CHL_5", "CHL_200",
+  "N3_5", "N3_200",
+  "SAL_5", "SAL_50", "SAL_100", "SAL_200", "SAL_500",
+  "TEMP_5av", "TEMP_50av", "TEMP_100av", "TEMP_200av", "TEMP_500av",
+  "TEMP_5min", "TEMP_50min", "TEMP_100min", "TEMP_200min", "TEMP_500min",
+  "TEMP_5max", "TEMP_50max", "TEMP_100max", "TEMP_200max", "TEMP_500max",
+  "DNC", "BATHY", "log_CHL5", "log_CHL200")
+
+read_env <- function(model_name) {
+  r <- stack(here::here(
+    "data", "derived_data", "outputs_for_modelling", "variables",
+    "combined_variables", paste0("environmental_stack_", model_name, ".tif")))
+
+  env <- raster::as.data.frame(r, xy = TRUE)
+  names(env) <- var_names
+
+  env %>%
+    na.omit() %>%
+    filter(BATHY <= 0) %>%
+    dplyr::select(
+      -N3_5, -N3_200, -CHL_5, -CHL_200,
+      -SAL_500, -TEMP_500av, -TEMP_500max, -TEMP_500min)
+}
+
+
+read_mask <- function(sp) {
+  mask_file <- if (sp %in% names(mask_list)) {
+    mask_list[[sp]]
+  } else {
+    "FAO_Atlantic_raster_0.05.tif"
+  }
+
+  m <- raster(here::here("data", "derived_data", mask_file))
+
+  if (!(sp %in% names(mask_list))) {
+    m <- crop(m, extent(xmin(m), 40, -60, 70))
+  }
+
+  m
+}
+
+#Excluding static drivers
+get_driver <- function(term) {
+  case_when(
+    str_detect(term, "TEMP") ~ "Temperature",
+    str_detect(term, "SAL")  ~ "Salinity",
+    str_detect(term, "MLD")  ~ "Mixed layer depth",
+    str_detect(term, "CHL")  ~ "Chlorophyll-a",
+    str_detect(term, "BATHY|DNC") ~ "Static",
+    TRUE ~ term)
+}
+
+#Calculate Shapley values of each environmental driver using historical logits and changes in model terms
+shapley_prob <- function(eta_hist, D) {
+  d <- ncol(D) # Number of dynamic drivers (e.g., 4 -> Temp, Sal, MLD, Chl)
+  
+  # 1. Creates a matrix with ALL 2^d possible combinations (FALSE / TRUE)
+  # FALSE = driver stays at historical value | TRUE = driver changes to future value
+  driver_states <- rep(list(c(FALSE, TRUE)), d) # Historical and future states for each predictor
+  subsets <- expand.grid(driver_states)         # Generate all possible predictor combinations
+  subsets <- as.matrix(subsets)                 # Convert combinations into a logical matrix
+  n_subsets <- nrow(subsets)
+  
+  # 2. Calculates suitability (0 to 1) for each cell in each combination
+  V <- matrix(0, nrow = length(eta_hist), ncol = n_subsets)
+  
+  for (k in 1:n_subsets) {
+    active_drivers <- subsets[k, ]
+    
+    if (any(active_drivers)) {
+      # Sums the shift (future - historical) only for drivers marked as TRUE
+      shift <- rowSums(D[, active_drivers, drop = FALSE])
+    } else {
+      shift <- 0 # NO driver changed (100% historical scenario)
+    }
+    
+    # Converts from link scale (logit) to probability scale
+    V[, k] <- plogis(eta_hist + shift)
+  }
+  
+  # 3. Calculates the marginal Shapley contribution (phi) for each driver
+  phi <- matrix(0, nrow = length(eta_hist), ncol = d, 
+                dimnames = list(NULL, colnames(D)))
+  
+  for (i in 1:d) {
+    for (k in 1:n_subsets) {
+      # We evaluate only scenarios where driver 'i' HAS NOT changed yet (FALSE)
+      if (!subsets[k, i]) {
+        
+        # How many drivers HAD ALREADY changed in this subset S
+        S_size <- sum(subsets[k, ])
+        
+        # Official combinatorial weight from Game Theory (Shapley, 1953)
+        weight <- factorial(S_size) * factorial(d - S_size - 1) / factorial(d)
+        
+        # Array position of the identical scenario, but adding driver 'i' (TRUE)
+        k_with_i <- k + 2^(i - 1)
+        
+        # Marginal effect = Probability (WITH driver i) - Probability (WITHOUT driver i)
+        marginal_effect <- V[, k_with_i] - V[, k]
+        
+        # Accumulates the weighted contribution for driver 'i'
+        phi[, i] <- phi[, i] + weight * marginal_effect
+      }
+    }
+  }
+  
+  # Returns contribution matrix, pure historical prob, and pure future prob
+  list(
+    phi    = phi,
+    p_hist = V[, 1],         # Column 1: All FALSE (100% historical)
+    p_fut  = V[, n_subsets]  # Last column: All TRUE (100% future)
+  )
+}
+
+out_dir <- here::here(
+  "product", "results_SCAMs", "projections",
+  paste0(start_year, "_", end_year), "changes_summaries")
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+
+out_file <- file.path(out_dir, "driver_contribution_partial_new.csv")
+if (file.exists(out_file)) file.remove(out_file)
+
+# ==============================================================================
+# 1. HISTORICAL CACHE PHASE: Calculate historical terms for each species once
+# ==============================================================================
+hist_cache <- list()
+unique_hist_models <- unique(scenarios$hist_label)
+
+cat("=== Starting Historical Pre-calculation ===\n")
+for (esm in unique_hist_models) {
+  cat("Reading historical environment:", esm, "\n")
+  hist_env <- read_env(esm)
+  hist_env$key <- paste(hist_env$x, hist_env$y, sep = "_")
+  
+  hist_cache[[esm]] <- list()
+  
+  for (sp in species_codes) {
+    cat("  Pre-calculating species:", sp, "\n")
+    
+    k_model <- selected_k[[sp]]
+    first_file <- here::here("product", "results_SCAMs", "projections",
+                             paste0(start_year, "_", end_year), "GFDL_hist", sp,
+                             paste0(sp, "_GFDL_hist_k", k_model, ".tif"))
+    model_path <- here::here("data", "derived_data", "models_sp00001",
+                             paste0(start_year, "_", end_year),
+                             paste0("model_", sp, "_k", k_model, ".RData"))
+    
+    model_env <- new.env()
+    load(model_path, envir = model_env)
+    
+    model_object <- model_env[[paste0("model_", sp, "_k", k_model)]]
+    model <- model_object$smod[[length(model_object$smod)]]
+    
+    r_ref <- raster(first_file)
+    m <- read_mask(sp)
+    if (!(sp %in% names(mask_list))) m <- crop(m, extent(xmin(m), 40, -60, 70))
+    m <- crop(m, r_ref)
+
+    idx_native <- which(!is.na(values(m)))
+    hist_env$cell_id <- cellFromXY(r_ref, cbind(hist_env$x, hist_env$y))
+    hist_use <- hist_env[hist_env$cell_id %in% idx_native, ]
+    
+    hist_terms <- predict(model, newdata = hist_use, type = "terms")
+    eta_hist   <- as.numeric(predict(model, newdata = hist_use, type = "link"))
+    
+    # Save to RAM only the essential data (keys and numerical predictions)
+    hist_cache[[esm]][[sp]] <- list(
+      key   = hist_use$key,
+      terms = hist_terms,
+      eta   = eta_hist)
+  }
+}
+
+# ==============================================================================
+# 2. PROJECTION PHASE: Process future scenarios fetching from historical cache
+# ==============================================================================
+cat("\n=== Starting Projections and Shapley ===\n")
+out <- list()
+n <- 1
+
+for (j in seq_len(nrow(scenarios))) {
+  
+  esm <- scenarios$hist_label[j]
+  cat("Processing future scenario:", scenarios$scen_name[j], "\n")
+  
+  fut_env <- read_env(scenarios$scen_label[j])
+  fut_env$key <- paste(fut_env$x, fut_env$y, sep = "_")
+
+  for (sp in species_codes) {
+    
+    cat("  Analyzing Shapley:", sp, "\n")
+    
+    # Load model for future predictions
+    k_model <- selected_k[[sp]]
+    first_file <- here::here("product", "results_SCAMs", "projections",
+                             paste0(start_year, "_", end_year), "GFDL_hist", sp,
+                             paste0(sp, "_GFDL_hist_k", k_model, ".tif"))
+    model_path <- here::here("data", "derived_data", "models_sp00001",
+                             paste0(start_year, "_", end_year),
+                             paste0("model_", sp, "_k", k_model, ".RData"))
+    
+    model_env <- new.env()
+    load(model_path, envir = model_env)
+    
+    model_object <- model_env[[paste0("model_", sp, "_k", k_model)]]
+    model <- model_object$smod[[length(model_object$smod)]]
+    
+    r_ref <- raster(first_file)
+    m <- read_mask(sp)
+    if (!(sp %in% names(mask_list))) m <- crop(m, extent(xmin(m), 40, -60, 70))
+    m <- crop(m, r_ref)
+
+    idx_native <- which(!is.na(values(m)))
+    fut_env$cell_id <- cellFromXY(r_ref, cbind(fut_env$x, fut_env$y))
+    fut_use <- fut_env[fut_env$cell_id %in% idx_native, ]
+    
+    # Intersect future keys with keys stored in historical cache
+    common_keys <- intersect(hist_cache[[esm]][[sp]]$key, fut_use$key)
+    
+    # Align future data
+    fut_use <- fut_use[match(common_keys, fut_use$key), ]
+    
+    # Align and fetch historical data from cache
+    idx_hist <- match(common_keys, hist_cache[[esm]][[sp]]$key)
+    hist_terms <- hist_cache[[esm]][[sp]]$terms[idx_hist, , drop = FALSE]
+    eta_hist   <- hist_cache[[esm]][[sp]]$eta[idx_hist]
+    
+    # Calculate ONLY the future
+    fut_terms  <- predict(model, newdata = fut_use,  type = "terms")
+    eta_fut    <- as.numeric(predict(model, newdata = fut_use,  type = "link"))
+    
+    D_terms <- fut_terms - hist_terms
+    
+    drv <- get_driver(colnames(D_terms))
+    keep_idx <- drv != "Static"
+    D_drv <- D_terms[, keep_idx, drop = FALSE]
+    colnames(D_drv) <- drv[keep_idx]
+    
+    stopifnot(max(abs(rowSums(D_drv) - (eta_fut - eta_hist))) < 1e-6)
+    
+    shap <- shapley_prob(eta_hist, as.matrix(D_drv))
+    
+    mean_hist <- mean(shap$p_hist)
+    
+    driver_summary <- tibble(
+      species  = sp,
+      scenario = scenarios$scen_name[j],
+      driver   = colnames(shap$phi),
+      mean_suitability_hist = mean_hist,
+      total_change_pct = 100 * mean(shap$p_fut - shap$p_hist) / mean_hist,
+      driver_change_pct = 100 * colMeans(shap$phi) / mean_hist, #signed contribution of each driver to the percentage change in mean suitability
+      share_gross_pct = 100 * colSums(abs(shap$phi)) / sum(abs(shap$phi))) #relative share (%) of total absolute Shapley contributions across spatial cells
+    
+    out[[n]] <- driver_summary
+    n <- n + 1
+    
+    write.table(
+      driver_summary, 
+      file = out_file, 
+      sep = ",", 
+      append = TRUE, 
+      col.names = !file.exists(out_file), 
+      row.names = FALSE)
+  }
+}
+
+# ==============================================================================
+# 3. CONSOLIDATION AND SAVING
+# ==============================================================================
+results <- bind_rows(out) %>%
+  arrange(species, scenario, desc(abs(driver_change_pct)))
+
+saveRDS(
+  results,
+  file.path(out_dir, "driver_contribution_shapley_all-native-new.rds"))
+
+write.csv(
+  results,
+  file.path(out_dir, "driver_contribution_shapley_all-native-new.csv"),
+  row.names = FALSE)
+```
+
+```{r plot_2060s}
+library(ggplot2)
+
+plot_data <- read.csv(file.path(out_dir, "driver_contribution_shapley_all-native-new.csv")) %>%
+  filter(grepl("2060s", scenario)) %>%
+  mutate(
+    scenario = trimws(sub("2060s$", "", scenario)),
+    species = factor(species, levels = rev(species_codes)),
+    driver = factor(driver, levels = c(
+      "Temperature", "Salinity", "Chlorophyll-a", "Mixed layer depth")))
+
+p_shapley <- ggplot(plot_data, aes(species, share_gross_pct, fill = driver)) +
+  geom_col(width = 0.75, color = "black", linewidth = 0.2, position = position_stack(reverse = T)) +
+  coord_flip() +
+  facet_wrap(~scenario, ncol = 2) +
+  scale_fill_manual(values = c(
+    "Temperature" = "chocolate3",
+    "Salinity" = "deepskyblue4",
+    "Chlorophyll-a" = "darkolivegreen4",
+    "Mixed layer depth" = "mediumpurple4")) +
+  scale_y_continuous(
+    breaks = c(25, 50, 75),
+    labels = function(x) paste0(x, "%"),
+    expand = c(0, 0)) +
+  labs(x = NULL, y = NULL, fill = NULL) +
+  theme_bw(base_size = 14) +
+  theme(
+    text = element_text(color = "black"),
+    axis.text = element_text(color = "black"),
+    strip.background = element_rect(
+      fill = "lightgray", color = NA),
+    strip.text = element_text(
+      size = 12, face = "bold", color = "black"),
+    panel.spacing = grid::unit(0.9, "lines"),
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank(),
+    legend.position = "bottom",
+    legend.text = element_text(color = "black"),
+    legend.key.size = grid::unit(0.5, "cm"),
+    legend.box.spacing = grid::unit(0.05, "cm"))
+
+ggsave(
+  file.path(out_dir, "driver_contribution_2060s_all-native.png"),
+  p_shapley, width = 11, height = 8, dpi = 300)
+```

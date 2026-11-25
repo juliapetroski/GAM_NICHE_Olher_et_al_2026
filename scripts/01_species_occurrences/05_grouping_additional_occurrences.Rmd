@@ -1,0 +1,300 @@
+---
+title: "05_grouping_specieslink_occurrences"
+author: "Julia Petroski Olher"
+date: "2026-03-30"
+output: html_document
+editor_options: 
+  chunk_output_type: console
+---
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+Script to clean additional data download from SpeciesLink website. 
+
+# Loading required libraries
+```{r}
+library (here) #enable easy file referencing 
+library(dplyr) #data cleaning
+library(data.table)
+library(ggplot2) #plotting
+library(cowplot) #plotting more than one plot
+library(sf) #library(rgeos) #mapping
+library(sp) #mapping
+#library(rgdal) #mapping
+library(maptools) #mapping
+library(plyr) #mapping
+library(dplyr)
+library(tidyverse)
+library(readxl)
+library(RColorBrewer)# plots
+library(CoordinateCleaner)
+library(terra)
+```
+
+# Reading species list
+```{r}
+species <- read.csv(here::here ("data", "raw_data", "species", "Brazilian_spp.csv"))
+
+#select and rename columns
+species_clean <- species %>% 
+  dplyr::select (SP, Taxonkey, CommonName, validated_names, mean_no_bs)%>% 
+  dplyr::rename (taxon_key = "Taxonkey", 
+          common_name = "CommonName",
+          SN = "validated_names")
+
+start_year = 1984 #1979, 1984, 1989
+end_year = 2020 #2015, 2020, 2025
+
+# Create output directories
+dir.create(here::here("data", "derived_data", "01_species_occurrences", "02_species_occurrences_no_outliers_automatic", paste0(start_year, "_", end_year)), recursive = TRUE, showWarnings = FALSE)
+dir.create(here::here("product", "figures_occurences", "02. interpolated_focal_only_presences_no_outliers", paste0(start_year, "_", end_year)), recursive = TRUE, showWarnings = FALSE)
+
+rm(species)
+
+raster_layer <- rast(here::here("data", "derived_data", "outputs_for_modelling",
+                                "variables", "NEMO-ERSEM", "TEMP_interpolated",
+                                "Hindcast", "0.5m", "annual_mean_temperature_raster.tif"))
+bathy_layer <- rast(here::here("data", "derived_data", "outputs_for_modelling",
+                               "variables", "BATHY", "bathy_Atl_res_0.05.tif"))
+dnc_raster <- rast(here::here("data", "derived_data", "outputs_for_modelling",
+                              "variables", "DNC", "DNC_res_0.05.tif"))
+
+sal_raster <- rast(here::here("data", "derived_data", "outputs_for_modelling",
+                              "variables", "NEMO-ERSEM", "SAL_interpolated",
+                              "Hindcast", "0.5m", "annual_mean_salinity_raster.tif"))
+
+valid_raster <- terra::ifel(!is.na(raster_layer) &
+                            !is.na(bathy_layer) &
+                            bathy_layer < 0 &
+                            !is.na(dnc_raster) &
+                            dnc_raster > 0, 1, NA)
+```
+
+# Grouping occurrences data
+```{r}
+number_occ_additional <- vector("list", length = nrow(species_clean))
+
+for(i in 1:nrow(species_clean)){
+  
+  load(here::here("data", "derived_data", "01_species_occurrences",
+                  "02_species_occurrences_no_outliers_automatic",
+                  paste0(start_year, "_", end_year),
+                  ifelse(i %in% c(1, 2, 3, 8, 9),
+                         paste0("SP", i, "_with_ICCAT.RData"),
+                         paste0("SP", i, ".RData"))))
+
+  assign(paste0("SP", i, "_additional"),
+         readRDS(here::here("data", "raw_data", "Species_link",
+                            paste0(start_year, "_", end_year),
+                            paste0("sp", i, "_cleaned.Rds"))))
+
+  sp_df <- get(paste0("SP", i))
+  additional_df <- get(paste0("SP", i, "_additional"))
+
+  occ_cleaned_obis_gbif <- nrow(sp_df)
+  occ_raw_additional <- nrow(additional_df)
+
+  sp_df$occurrenceStatus <- 1
+  additional_df$occurrenceStatus <- 1
+  additional_df$SP_id <- i
+
+  sp_coords <- st_coordinates(sp_df)
+  sp_df$decimalLongitude <- sp_coords[, 1]
+  sp_df$decimalLatitude <- sp_coords[, 2]
+
+  additional_coords <- st_coordinates(additional_df)
+  additional_df$decimalLongitude <- additional_coords[, 1]
+  additional_df$decimalLatitude <- additional_coords[, 2]
+
+  combined_df <- bind_rows(sp_df, additional_df)
+  joined_occ <- nrow(combined_df)
+
+  combined_df_Atl <- combined_df %>%
+    dplyr::mutate(decimalLongitude = round(decimalLongitude, 5),
+                  decimalLatitude = round(decimalLatitude, 5)) %>%
+    dplyr::distinct(decimalLongitude, decimalLatitude, .keep_all = TRUE)
+
+  unique_occ_after_join <- nrow(combined_df_Atl)
+
+  temp_values <- terra::extract(raster_layer, vect(combined_df_Atl))
+  bathy_values <- terra::extract(bathy_layer, vect(combined_df_Atl))
+  dnc_values <- terra::extract(dnc_raster, vect(combined_df_Atl))
+
+  combined_df_Atl$temp <- temp_values[, 2]
+  combined_df_Atl$bathy_raster <- bathy_values[, 2]
+  combined_df_Atl$dnc <- dnc_values[, 2]
+
+  valid_points_before_move <- combined_df_Atl[!is.na(combined_df_Atl$temp) &
+                                              !is.na(combined_df_Atl$bathy_raster) &
+                                              combined_df_Atl$bathy_raster < 0 &
+                                              !is.na(combined_df_Atl$dnc) &
+                                              combined_df_Atl$dnc > 0, ]
+  not_valid_points_before_move <- combined_df_Atl[is.na(combined_df_Atl$temp) |
+                                                  is.na(combined_df_Atl$bathy_raster) |
+                                                  combined_df_Atl$bathy_raster >= 0 |
+                                                  is.na(combined_df_Atl$dnc) |
+                                                  combined_df_Atl$dnc <= 0, ]
+
+  n_valid_points_before_move <- nrow(valid_points_before_move)
+  n_not_valid_points_before_move <- nrow(not_valid_points_before_move)
+
+  if (nrow(not_valid_points_before_move) > 0) {
+    moved_points <- rSDM::points2nearestcell(locs = not_valid_points_before_move,
+                                             ras = valid_raster,
+                                             distance = 10000,
+                                             move = TRUE,
+                                             table = FALSE,
+                                             map = "none")
+    moved_points <- st_as_sf(moved_points)
+    moved_points <- st_transform(moved_points, crs = crs(raster_layer))
+
+    coords_moved <- st_coordinates(moved_points)
+    moved_points$decimalLongitude <- coords_moved[, 1]
+    moved_points$decimalLatitude <- coords_moved[, 2]
+
+    moved_temp_values <- terra::extract(raster_layer, vect(moved_points))
+    moved_bathy_values <- terra::extract(bathy_layer, vect(moved_points))
+    moved_dnc_values <- terra::extract(dnc_raster, vect(moved_points))
+
+    moved_points$temp <- moved_temp_values[, 2]
+    moved_points$bathy_raster <- moved_bathy_values[, 2]
+    moved_points$dnc <- moved_dnc_values[, 2]
+
+    moved_valid_points <- moved_points[!is.na(moved_points$temp) &
+                                       !is.na(moved_points$bathy_raster) &
+                                       moved_points$bathy_raster < 0 &
+                                       !is.na(moved_points$dnc) &
+                                       moved_points$dnc > 0, ]
+    not_valid_points <- moved_points[is.na(moved_points$temp) |
+                                     is.na(moved_points$bathy_raster) |
+                                     moved_points$bathy_raster >= 0 |
+                                     is.na(moved_points$dnc) |
+                                     moved_points$dnc <= 0, ]
+  } else {
+    moved_valid_points <- not_valid_points_before_move
+    not_valid_points <- not_valid_points_before_move
+  }
+
+  valid_points <- rbind(valid_points_before_move, moved_valid_points)
+  
+  if (i %in% c(1, 2, 3, 8, 9)) {
+    sal_valid <- terra::extract(sal_raster, vect(valid_points))
+    valid_points$sal <- sal_valid[, 2]
+
+    low_sal_points <- valid_points[is.na(valid_points$sal) | valid_points$sal < 30, ]
+    valid_points <- valid_points[!is.na(valid_points$sal) & valid_points$sal >= 30, ]
+
+    not_valid_points$sal <- rep(NA_real_, nrow(not_valid_points))
+    not_valid_points <- rbind(not_valid_points, low_sal_points)
+  }
+  
+  # if (i == 13) {
+  # valid_points <- valid_points[
+  #   !(valid_points$decimalLatitude > -15),]
+  # } #removing outliers from North Brazil 
+  
+  if (i == 6) {
+  valid_points <- valid_points[
+    !(valid_points$decimalLongitude == -48.54944 & valid_points$decimalLatitude == 26.10444) &
+    !(valid_points$decimalLongitude == -76.73184 & valid_points$decimalLatitude == 12.75587),]
+  } #removing specific outlier points
+  
+  if (i == 7) {
+  valid_points <- valid_points[
+    !(valid_points$decimalLongitude == -48.31004 & valid_points$decimalLatitude == 25.51406) &
+    !(valid_points$decimalLongitude == -55 & valid_points$decimalLatitude == 10) &
+    !(valid_points$decimalLongitude == -35.68997 & valid_points$decimalLatitude == -4.53089) &
+    !(valid_points$decimalLongitude == -42.94806 & valid_points$decimalLatitude == -26.97667),]
+  } #removing specific outlier points
+  
+  if (i == 4) {
+  valid_points <- valid_points[
+    !(valid_points$decimalLongitude == -7.42778 & valid_points$decimalLatitude == -34.66222) &
+    !(valid_points$decimalLongitude == -55 & valid_points$decimalLatitude == 10),]
+  } #removing specific outlier points
+  
+  if (i == 5) {
+  valid_points <- valid_points[
+    !(valid_points$decimalLongitude == -30 & valid_points$decimalLatitude == -10) &
+    !(valid_points$decimalLongitude == -42.94806 & valid_points$decimalLatitude == -26.97667),]
+  } #removing specific outlier points
+  
+  if (i == 11) {
+    low_raster_points <- valid_points[is.na(valid_points$bathy_raster) | valid_points$bathy_raster < -1000, ]
+    valid_points <- valid_points[!is.na(valid_points$bathy_raster) & valid_points$bathy_raster >= -1000, ]
+
+    not_valid_points$bathy_raster <- rep(NA_real_, nrow(not_valid_points))
+    not_valid_points <- rbind(not_valid_points, low_raster_points)
+  } #removing specific outlier points
+  
+  if (i == 14) {
+    low_raster_points <- valid_points[is.na(valid_points$bathy_raster) | valid_points$bathy_raster < -1000, ]
+    valid_points <- valid_points[!is.na(valid_points$bathy_raster) & valid_points$bathy_raster >= -1000, ]
+
+    not_valid_points$bathy_raster <- rep(NA_real_, nrow(not_valid_points))
+    not_valid_points <- rbind(not_valid_points, low_raster_points)
+  } #removing specific outlier points
+  
+  if (i == 13) {
+    low_raster_points <- valid_points[is.na(valid_points$bathy_raster) | valid_points$bathy_raster < -1000, ]
+    valid_points <- valid_points[!is.na(valid_points$bathy_raster) & valid_points$bathy_raster >= -1000, ]
+
+    not_valid_points$bathy_raster <- rep(NA_real_, nrow(not_valid_points))
+    not_valid_points <- rbind(not_valid_points, low_raster_points)
+  } #removing specific outlier points
+  
+  n_moved_points <- nrow(moved_valid_points)
+  final_occ <- nrow(valid_points)
+  final_not_valid_occ <- nrow(not_valid_points)
+
+  png(here::here("product", "figures_occurences", "02. interpolated_focal_only_presences_no_outliers",
+                 paste0(start_year, "_", end_year),
+                 paste0("SP", i, "_with_additional.png")),
+      width = 3500, height = 2700, res = 300)
+  plot(bathy_layer, main = paste0("With additional: valid (black - ", final_occ,
+                                  ") x not valid (red - ", final_not_valid_occ, ") SP ", i))
+  plot(st_geometry(not_valid_points), add = TRUE, col = "red", pch = 16, cex = 0.2)
+  plot(st_geometry(valid_points), add = TRUE, col = "black", pch = 16, cex = 0.2)
+  dev.off()
+
+  assign(paste0("SP", i), valid_points)
+
+  save(list = paste0("SP", i),
+       file = here::here("data", "derived_data", "01_species_occurrences",
+                         "02_species_occurrences_no_outliers_automatic",
+                         paste0(start_year, "_", end_year),
+                         paste0("SP", i, "_with_add.RData")))
+
+  number_occ <- data.frame(
+    SP = paste0("SP", i),
+    occ_cleaned_obis_gbif = occ_cleaned_obis_gbif,
+    occ_raw_additional = occ_raw_additional,
+    joined_occ = joined_occ,
+    unique_occ_after_join = unique_occ_after_join,
+    n_valid_points_before_move = n_valid_points_before_move,
+    n_not_valid_points_before_move = n_not_valid_points_before_move,
+    n_moved_points = n_moved_points,
+    final_occ = final_occ,
+    final_not_valid_occ = final_not_valid_occ)
+
+  write.csv(number_occ,
+            file = here::here("data", "derived_data", "01_species_occurrences",
+                              "02_species_occurrences_no_outliers_automatic",
+                              paste0(start_year, "_", end_year),
+                              paste0("SP", i, "_with_add_number_occ.csv")),
+            row.names = FALSE)
+
+  number_occ_additional[[i]] <- number_occ
+}
+
+number_occ_additional <- dplyr::bind_rows(number_occ_additional)
+
+write.csv(number_occ_additional,
+          file = here::here("data", "derived_data", "01_species_occurrences",
+                            "02_species_occurrences_no_outliers_automatic",
+                            paste0(start_year, "_", end_year),
+                            "species_with_add_number_occ.csv"),
+          row.names = FALSE)
+```
+
